@@ -2,6 +2,7 @@
 """Live end-to-end visual verification & throughput benchmark on REAL allenai/Molmo3-8B!"""
 import base64
 import json
+import re
 import subprocess
 import sys
 import time
@@ -124,6 +125,57 @@ def main():
         ], stream=False, max_tokens=64)
         print(f"Response (total={tot:.2f}s): {txt_jpg!r}")
         assert "8090" in txt_jpg
+
+        # Test 4: Phase 2 Grounding / Pointing (exact pixel coordinates inside button bounding boxes!)
+        print("\n=== Test 4: Phase 2 Grounding / Pointing ===")
+        txt_save, _, tot, _ = post_chat(base, [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}"}},
+                {"type": "text", "text": "Point to the Save Changes button."},
+            ],
+        }], stream=False, max_tokens=64)
+        print(f"Save Changes ({tot:.2f}s): {txt_save!r}")
+        assert "<|POINT_" not in txt_save
+        pts_save = [(int(x), int(y)) for x, y in re.findall(r"\((\d+),(\d+)\)#\d+", txt_save)]
+        assert len(pts_save) == 1, f"Expected 1 Save point, got {pts_save}"
+        sx, sy = pts_save[0]
+        assert 30 <= sx <= 230 and 270 <= sy <= 325, f"Save point {(sx, sy)} outside [30..230, 270..325]"
+
+        txt_cancel, _, tot, _ = post_chat(base, [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}"}},
+                {"type": "text", "text": "Point to the Cancel button."},
+            ],
+        }], stream=True, max_tokens=64)
+        print(f"Cancel SSE   ({tot:.2f}s): {txt_cancel!r}")
+        assert "<|POINT_" not in txt_cancel
+        pts_cancel = [(int(x), int(y)) for x, y in re.findall(r"\((\d+),(\d+)\)#\d+", txt_cancel)]
+        assert len(pts_cancel) == 1, f"Expected 1 Cancel point, got {pts_cancel}"
+        cx, cy = pts_cancel[0]
+        assert 250 <= cx <= 400 and 270 <= cy <= 325, f"Cancel point {(cx, cy)} outside [250..400, 270..325]"
+
+        txt_both, _, tot, _ = post_chat(base, [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}"}},
+                {"type": "text", "text": "Point to all the buttons in this dialog."},
+            ],
+        }], stream=False, max_tokens=96)
+        print(f"All buttons  ({tot:.2f}s): {txt_both!r}")
+        pts_both = [(int(x), int(y)) for x, y in re.findall(r"\((\d+),(\d+)\)#\d+", txt_both)]
+        assert len(pts_both) == 2, f"Expected 2 button points, got {pts_both}"
+
+        txt_none, _, tot, _ = post_chat(base, [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}"}},
+                {"type": "text", "text": "Point to the elephant."},
+            ],
+        }], stream=False, max_tokens=64)
+        print(f"Absent obj   ({tot:.2f}s): {txt_none!r}")
+        assert re.findall(r"\((\d+),(\d+)\)#\d+", txt_none) == []
 
         print("\nMOLMO3_8B_LIVE_VISUAL_VERIFICATION_PASS!")
     finally:

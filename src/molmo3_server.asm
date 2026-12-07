@@ -137,6 +137,15 @@ contract append_one_tok
     stack_net 0
 end
 
+// format_point_xy(rdi=u8* dst, rsi=const M3ImageLayout*, edx=img_w, ecx=img_h, r8d=in_pt_list) -> rax=len
+contract format_point_xy
+    inputs    rdi, rsi, rdx, rcx, r8
+    outputs   rax
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm3, flags
+    stack_max 96
+    stack_net 0
+end
+
 contract handle_chat_completions
     inputs    rdi, rsi, rdx
     outputs   none
@@ -413,6 +422,57 @@ append_one_tok:
     xor eax, eax
     ret
 
+// format_point_xy(rdi=u8* dst, rsi=const M3ImageLayout*, edx=img_w, ecx=img_h, r8d=in_pt_list) -> rax=len
+// Formats resolved Phase 2 grounding triple into "(x,y)#" or " (x,y)#" in original image pixels!
+format_point_xy:
+    frame save rbx, r12, r13, r14, r15, align 16
+        mov rbx, rdi                // dst
+        mov r14, rdi                // dst_start
+        mov r15d, r8d               // in_pt_list
+
+        mov rdi, rsi                // lay
+        mov esi, edx                // img_w
+        mov edx, ecx                // img_h
+        mov ecx, [rel g_eng + eng.M3Engine.grd_patch]
+        mov r8d, [rel g_eng + eng.M3Engine.grd_subpatch]
+        mov r9d, [rel g_eng + eng.M3Engine.grd_loc]
+        call imgp.m3_point_to_pixels
+        test rax, rax
+        js .ret0
+        mov r12, rax                // x_px
+        mov r13, rdx                // y_px
+
+        test r15d, r15d
+        jz .no_sp
+        mov byte [rbx], 32          // ' '
+        inc rbx
+    .no_sp:
+        mov byte [rbx], 40          // '('
+        inc rbx
+        mov rdi, rbx
+        mov esi, 24
+        mov rdx, r12
+        call fmt.u64_dec
+        add rbx, rax
+        mov byte [rbx], 44          // ','
+        inc rbx
+        mov rdi, rbx
+        mov esi, 24
+        mov rdx, r13
+        call fmt.u64_dec
+        add rbx, rax
+        mov byte [rbx], 41          // ')'
+        mov byte [rbx + 1], 35      // '#'
+        add rbx, 2
+        mov rax, rbx
+        sub rax, r14
+        jmp .done
+    .ret0:
+        xor eax, eax
+    .done:
+    end
+    ret
+
 // append_text_tokens(rdi=const u8* text, rsi=len) -> rax=1 ok / 0 fail
 append_text_tokens:
     frame save rbx, align 16
@@ -446,7 +506,7 @@ append_text_tokens:
 // handle_chat_completions(rdi=client_fd, rsi=body_ptr, rdx=body_len)
 // ============================================================================
 handle_chat_completions:
-    frame save rbx, r12, r13, r14, r15, locals(doc: json.JsonDoc, fd: i64, stream: u32, max_toks: u32, n_img_toks: u32, has_sys: u32, sys_len: u64, prev_role: u32, msg_idx: i32, part_idx: i32, png_info: png.PngInfo, png_scr: png.PngScratch, jpg_info: jpg.JpgInfo, img_w: u32, img_h: u32, prep: imgp.M3PrepParams, lay: imgp.M3ImageLayout, utf8_len: u64, gen_cnt: u32, finish_len: u32, cur_tok: i64, total_out: u64, jw: json.JsonWriter), align 16
+    frame save rbx, r12, r13, r14, r15, locals(doc: json.JsonDoc, fd: i64, stream: u32, max_toks: u32, n_img_toks: u32, has_sys: u32, sys_len: u64, prev_role: u32, msg_idx: i32, part_idx: i32, png_info: png.PngInfo, png_scr: png.PngScratch, jpg_info: jpg.JpgInfo, img_w: u32, img_h: u32, prep: imgp.M3PrepParams, lay: imgp.M3ImageLayout, utf8_len: u64, gen_cnt: u32, finish_len: u32, in_pt_list: u32, step_done: u32, cur_tok: i64, total_out: u64, jw: json.JsonWriter), align 16
         mov [rsp + frame.fd], rdi
         mov dword [rsp + frame.stream], 0
         mov dword [rsp + frame.max_toks], 512
@@ -942,15 +1002,59 @@ handle_chat_completions:
         mov qword [rsp + frame.total_out], 0
         mov dword [rsp + frame.gen_cnt], 0
         mov dword [rsp + frame.finish_len], 0
+        mov dword [rsp + frame.in_pt_list], 0
 
         // 4. Autoregressive decode loop (1 PM4 IB per token!)
     .gen_lp:
         mov r12, [rsp + frame.cur_tok]
+        mov dword [rsp + frame.step_done], 0
         cmp r12d, [rel g_eng + eng.M3Engine.hdr + m3k.M3kHeader.eos_id]
         je .gen_stop
         cmp r12d, [rel g_eng + eng.M3Engine.hdr + m3k.M3kHeader.pad_id]
         je .gen_stop
 
+        // Phase 2 Grounding tokens: suppress raw <|POINT_PATCH|>/<|CENTER_PATCH|>/<|POINT_SUBPATCH|>,
+        // and on <|POINT_LOC|> resolve coordinates first and emit formatted "(x,y)#"!
+        cmp r12d, [rel g_eng + eng.M3Engine.hdr + m3k.M3kHeader.pt_patch_id]
+        je .gen_next
+        cmp r12d, [rel g_eng + eng.M3Engine.hdr + m3k.M3kHeader.center_patch_id]
+        je .gen_next
+        cmp r12d, [rel g_eng + eng.M3Engine.hdr + m3k.M3kHeader.pt_sub_id]
+        je .gen_next
+        cmp r12d, [rel g_eng + eng.M3Engine.hdr + m3k.M3kHeader.seg_mask_id]
+        je .gen_next
+        cmp r12d, [rel g_eng + eng.M3Engine.hdr + m3k.M3kHeader.pt_loc_id]
+        jne .gen_normal_tok
+
+        // Resolve <|POINT_LOC|> now so g_eng.grd_patch/subpatch/loc hold the finished point!
+        inc dword [rsp + frame.gen_cnt]
+        mov eax, [rsp + frame.gen_cnt]
+        cmp eax, [rsp + frame.max_toks]
+        jae .gen_length
+        lea rdi, [rel g_eng]
+        mov esi, r12d
+        call eng.m3_engine_decode_step
+        test rax, rax
+        js .gen_stop
+        mov [rsp + frame.cur_tok], rax
+        mov dword [rsp + frame.step_done], 1
+
+        cmp dword [rel g_eng + eng.M3Engine.grd_pt_valid], 0
+        je .gen_lp
+        lea rdi, [rel g_pt_fmt]
+        lea rsi, [rsp + frame.lay]
+        mov edx, [rsp + frame.img_w]
+        mov ecx, [rsp + frame.img_h]
+        mov r8d, [rsp + frame.in_pt_list]
+        call format_point_xy
+        test rax, rax
+        jz .gen_lp
+        mov dword [rsp + frame.in_pt_list], 1
+        mov rdx, rax
+        lea rax, [rel g_pt_fmt]
+        jmp .emit_bytes
+
+    .gen_normal_tok:
         // Decode token -> UTF-8 bytes
         lea rdi, [rel g_tok]
         mov esi, r12d
@@ -959,6 +1063,18 @@ handle_chat_completions:
         test rdx, rdx
         jz .gen_next
 
+        // Reset in_pt_list when closing quote '"' or '>' appears after coords="..."
+        cmp dword [rsp + frame.in_pt_list], 0
+        je .emit_bytes
+        movzx ecx, byte [rax]
+        cmp cl, 34                      // '"'
+        je .clr_pt_list
+        cmp cl, 62                      // '>'
+        jne .emit_bytes
+    .clr_pt_list:
+        mov dword [rsp + frame.in_pt_list], 0
+
+    .emit_bytes:
         cmp dword [rsp + frame.stream], 0
         je .acc_nonstream
 
@@ -1009,6 +1125,8 @@ handle_chat_completions:
         add [rsp + frame.total_out], rdx
 
     .gen_next:
+        cmp dword [rsp + frame.step_done], 0
+        jne .gen_lp
         inc dword [rsp + frame.gen_cnt]
         mov eax, [rsp + frame.gen_cnt]
         cmp eax, [rsp + frame.max_toks]
@@ -1546,6 +1664,7 @@ region bss, address=file_end
     g_img_special_ids: reserve u32[6], align=4
     g_stat_buf:        reserve u8[144], align=8
     g_utf8_buf:        reserve u8[256], align=16
+    g_pt_fmt:          reserve u8[64], align=16
     g_tok:             reserve tok.Tokenizer, align=16
     g_tok_scratch:     reserve u32[4096], align=16
     g_prompt_ids:      reserve u32[MAX_PROMPT_TOKS], align=16

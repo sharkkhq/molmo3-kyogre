@@ -106,6 +106,15 @@ contract m3_emit_image_tokens
     stack_net 0
 end
 
+// m3_point_to_pixels(rdi=const M3ImageLayout*, esi=img_w, edx=img_h, ecx=local_patch, r8d=subpatch, r9d=loc) -> (rax=x_px or -1, rdx=y_px)
+contract m3_point_to_pixels
+    inputs    rdi, rsi, rdx, rcx, r8, r9
+    outputs   rax, rdx
+    clobbers  rax, rcx, rdx, r8..r11, xmm0..xmm3, flags
+    stack_max 0
+    stack_net 0
+end
+
 // ============================================================================
 // Implementation
 // ============================================================================
@@ -908,6 +917,95 @@ m3_emit_image_tokens:
         mov rax, -1
     .done:
     end
+    ret
+
+// Exact port of processing_molmo3.py:_point_to_pixels(triple, metadata) -> (rax=x_px or -1, rdx=y_px)
+// Since pool=2 pads strictly on bottom/right (h_pad//2 == 0), high-res token hi = local_patch - n_global_tokens
+// maps directly to (gy, gx) = divmod(hi, grid_w), patch (y, x) = (2*gy + sub//2, 2*gx + sub%2),
+// and loc in 0..15 maps to dx = (loc//4 + 0.5)/4, dy = (loc%4 + 0.5)/4!
+m3_point_to_pixels:
+    mov r10d, edx                   // save img_h
+    cmp ecx, [rdi + M3ImageLayout.n_global_tokens]
+    jb .invalid
+    sub ecx, [rdi + M3ImageLayout.n_global_tokens]
+    cmp ecx, [rdi + M3ImageLayout.n_high_tokens]
+    jae .invalid
+    cmp r8d, 4
+    jae .invalid
+    cmp r9d, 16
+    jae .invalid
+    mov r11d, [rdi + M3ImageLayout.grid_w]
+    test r11d, r11d
+    jz .invalid
+
+    // (gy, gx) = divmod(hi, grid_w)
+    mov eax, ecx
+    xor edx, edx
+    div r11d                        // eax = gy, edx = gx
+    // y_patch = gy * 2 + (sub >> 1), x_patch = gx * 2 + (sub & 1)
+    shl eax, 1
+    mov ecx, r8d
+    shr ecx, 1
+    add eax, ecx                    // eax = y_patch
+    shl edx, 1
+    and r8d, 1
+    add edx, r8d                    // edx = x_patch
+
+    cmp eax, [rdi + M3ImageLayout.map_h]
+    jae .invalid
+    cmp edx, [rdi + M3ImageLayout.map_w]
+    jae .invalid
+
+    // x_px = round(((x_patch * 4 + (loc >> 2)) + 0.5) * img_w / (map_w * 4))
+    shl edx, 2
+    mov ecx, r9d
+    shr ecx, 2
+    add edx, ecx
+    cvtsi2ss xmm0, edx
+    addss xmm0, [rel c_half]
+    cvtsi2ss xmm1, esi              // img_w
+    mulss xmm0, xmm1
+    mov ecx, [rdi + M3ImageLayout.map_w]
+    shl ecx, 2
+    cvtsi2ss xmm2, ecx
+    divss xmm0, xmm2
+    cvtss2si r8d, xmm0              // rounded x_px
+    test r8d, r8d
+    jns .x_lo
+    xor r8d, r8d
+.x_lo:
+    cmp r8d, esi
+    jb .x_hi
+    lea r8d, [esi - 1]
+.x_hi:
+
+    // y_px = round(((y_patch * 4 + (loc & 3)) + 0.5) * img_h / (map_h * 4))
+    shl eax, 2
+    and r9d, 3
+    add eax, r9d
+    cvtsi2ss xmm0, eax
+    addss xmm0, [rel c_half]
+    cvtsi2ss xmm1, r10d             // img_h
+    mulss xmm0, xmm1
+    mov ecx, [rdi + M3ImageLayout.map_h]
+    shl ecx, 2
+    cvtsi2ss xmm2, ecx
+    divss xmm0, xmm2
+    cvtss2si edx, xmm0              // rounded y_px
+    test edx, edx
+    jns .y_lo
+    xor edx, edx
+.y_lo:
+    cmp edx, r10d
+    jb .y_hi
+    lea edx, [r10d - 1]
+.y_hi:
+    mov eax, r8d
+    ret
+
+.invalid:
+    mov rax, -1
+    xor edx, edx
     ret
 
 end

@@ -65,6 +65,9 @@ typedef struct { uint32_t width, height, ncomp, _pad; } JpgInfo;
 extern int64_t k_jpg_decode(const uint8_t *src, uint64_t len, uint8_t *dst_rgba, uint64_t cap,
                             JpgInfo *info, void *ctx_5824);
 
+typedef struct { int64_t x, y; } PointXY;
+extern PointXY k_m3_point_to_pixels(const M3ImageLayout *lay, uint32_t w, uint32_t h, uint32_t patch, uint32_t sub, uint32_t loc);
+
 static void test_jpeg_file(const char *path, int exp_r, int exp_g, int exp_b) {
     FILE *f = fopen(path, "rb");
     assert(f);
@@ -160,6 +163,19 @@ int main(void) {
     assert(ntoks == 200 + (int64_t)(lay.grid_w + 1) * lay.grid_h);
     assert(toks[0] == 151940 && toks[1] == 151942 && toks[196] == 151942 && toks[197] == 151937 && toks[198] == 151936);
     assert(toks[199 + lay.grid_w] == 151939 && toks[ntoks - 1] == 151937);
+
+    // Check Phase 2 m3_point_to_pixels against exact processing_molmo3.py math!
+    PointXY p_low = k_m3_point_to_pixels(&lay, 1280, 720, 10, 0, 0);
+    assert(p_low.x == -1); // low-res token rejected!
+    // Center high-res token: gy = grid_h/2, gx = grid_w/2, sub=0, loc=5 (dx=1.5/4, dy=1.5/4)
+    uint32_t gy = lay.grid_h / 2, gx = lay.grid_w / 2;
+    uint32_t ptok = lay.n_global_tokens + gy * lay.grid_w + gx;
+    PointXY pc = k_m3_point_to_pixels(&lay, 1280, 720, ptok, 0, 5);
+    double ref_x = ((double)(gx * 2) + (1.0 + 0.5) / 4.0) / (double)lay.map_w * 1280.0;
+    double ref_y = ((double)(gy * 2) + (1.0 + 0.5) / 4.0) / (double)lay.map_h * 720.0;
+    printf("POINT_TO_PIXELS (1280x720, tok=%u, sub=0, loc=5): got=(%ld,%ld) ref=(%.1f,%.1f)\n",
+           ptok, (long)pc.x, (long)pc.y, ref_x, ref_y);
+    assert(fabs((double)pc.x - ref_x) <= 1.0 && fabs((double)pc.y - ref_y) <= 1.0);
 
     free(rgba); free(pixels); free(pooling); free(pos_ids); free(scratch);
     if (system("magick -size 32x32 xc:'rgb(220,40,60)' -sampling-factor 4:2:0 -quality 95 build/t_420.jpg && "

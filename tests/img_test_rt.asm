@@ -14,6 +14,7 @@ export k_jpg_decode, function
 export k_m3_select_tiling, function
 export k_m3_preprocess_rgba, function
 export k_m3_emit_image_tokens, function
+export k_m3_point_to_pixels, function
 
 region text, alloc, exec, align=16
 k_b64_decode:           jmp codec.base64_decode
@@ -22,6 +23,7 @@ k_jpg_decode:           jmp jpg.jpg_decode
 k_m3_select_tiling:     jmp imgp.m3_select_tiling
 k_m3_preprocess_rgba:   jmp imgp.m3_preprocess_rgba
 k_m3_emit_image_tokens: jmp imgp.m3_emit_image_tokens
+k_m3_point_to_pixels:   jmp imgp.m3_point_to_pixels
 
 emit mem.text
 emit codec.text
