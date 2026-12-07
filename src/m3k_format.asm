@@ -45,11 +45,11 @@ TID_GRD_SUB_Q       = 20            // F16W32 [512, llm_hidden] + bias
 TID_GRD_LOC_Q       = 21            // F16W32 [64, llm_hidden] + bias (padded 16->64)
 TID_GRD_BLD_SUB     = 22            // F16W32 [llm_hidden, 512] + bias
 TID_GRD_BLD_LOC     = 23            // F32    [16, llm_hidden]
-TID_GRD_SLK_IN1     = 24            // F16W32 [1024, 512]
-TID_GRD_SLK_IN2     = 25            // F16W32 [1024, llm_hidden]
-TID_GRD_SLK_OUT     = 26            // F16W32 [1024, 512] + bias
-TID_GRD_CONV_PROJ   = 27            // F16W32 [512, 2*vit_hidden] + bias
-TID_GRD_CONV_W      = 28            // F32    [512, 512, 3, 3] + bias
+TID_GRD_SLK_IN1     = 24            // F16W32 [2048, 512]  (2*sub*2 = [x, gate])
+TID_GRD_SLK_IN2     = 25            // F16W32 [2048, llm_hidden]
+TID_GRD_SLK_OUT     = 26            // F16W32 [1024, 1024] + bias (first 512 = subpatch_k)
+TID_GRD_CONV_PROJ   = 27            // F16W32 [512, 2*vit_hidden] + bias (1x1 conv)
+TID_GRD_CONV_W      = 28            // F16W32 [512, 4608] + bias (3x3 conv transposed to [out, kh*kw*in])
 
 // Per-ViT-layer IDs: 64 + layer * 8 + slot (25 layers -> 64..263)
 TID_VIT_BASE        = 64

@@ -545,6 +545,61 @@ int main(int argc, char **argv) {
                 PACK_VIS_LIN(TID_CONN_W2, LLM_H, LLM_I, LLM_H, LLM_I, NULL);
             } else if (strcmp(nm, "model.connector.image_projector.w3.weight") == 0) {
                 PACK_VIS_LIN(TID_CONN_W3, LLM_I, VIT_H, LLM_I, VIT_H, NULL);
+            // Phase 2 Grounding / Pointing Head weights (all in BO_VISION, ~46 MiB!)
+            } else if (strcmp(nm, "model.x_norm.weight") == 0) {
+                float *w = st_load_f32(&sh, t, &n);
+                uint64_t off = bo_append(&bos[M3K_BO_VISION], w, n * 4);
+                add_entry(TID_GRD_XNORM, M3K_BO_VISION, off, 0, M3K_FMT_F32, 1, LLM_H, n * 4);
+                free(w);
+            } else if (strcmp(nm, "model.patch_k.weight") == 0) {
+                PACK_VIS_LIN(TID_GRD_PATCH_K, 512, LLM_H, 512, LLM_H, "model.patch_k.bias");
+            } else if (strcmp(nm, "model.patch_q.weight") == 0) {
+                PACK_VIS_LIN(TID_GRD_PATCH_Q, 512, LLM_H, 512, LLM_H, "model.patch_q.bias");
+            } else if (strcmp(nm, "model.subpatch_hidden.weight") == 0) {
+                PACK_VIS_LIN(TID_GRD_SUB_HID, 512, 2 * VIT_H, 512, 2 * VIT_H, "model.subpatch_hidden.bias");
+            } else if (strcmp(nm, "model.subpatch_q.weight") == 0) {
+                PACK_VIS_LIN(TID_GRD_SUB_Q, 512, LLM_H, 512, LLM_H, "model.subpatch_q.bias");
+            } else if (strcmp(nm, "model.loc_q.weight") == 0) {
+                PACK_VIS_LIN(TID_GRD_LOC_Q, 16, LLM_H, 64, LLM_H, "model.loc_q.bias");
+            } else if (strcmp(nm, "model.build_subpatch_embeddings.weight") == 0) {
+                PACK_VIS_LIN(TID_GRD_BLD_SUB, LLM_H, 512, LLM_H, 512, "model.build_subpatch_embeddings.bias");
+            } else if (strcmp(nm, "model.build_location_embeddings.weight") == 0) {
+                float *w = st_load_f32(&sh, t, &n);
+                uint64_t off = bo_append(&bos[M3K_BO_VISION], w, n * 4);
+                add_entry(TID_GRD_BLD_LOC, M3K_BO_VISION, off, 0, M3K_FMT_F32, 16, LLM_H, n * 4);
+                free(w);
+            } else if (strcmp(nm, "model.subpatch_loc_k.w_in1.weight") == 0) {
+                PACK_VIS_LIN(TID_GRD_SLK_IN1, 2048, 512, 2048, 512, NULL);
+            } else if (strcmp(nm, "model.subpatch_loc_k.w_in2.weight") == 0) {
+                PACK_VIS_LIN(TID_GRD_SLK_IN2, 2048, LLM_H, 2048, LLM_H, NULL);
+            } else if (strcmp(nm, "model.subpatch_loc_k.w_out.weight") == 0) {
+                PACK_VIS_LIN(TID_GRD_SLK_OUT, 1024, 1024, 1024, 1024, "model.subpatch_loc_k.w_out.bias");
+            } else if (strcmp(nm, "model.subpatch_conv.proj.weight") == 0) {
+                // Conv2d 1x1 [512, 2304, 1, 1] is identical to Linear [512, 2304]
+                PACK_VIS_LIN(TID_GRD_CONV_PROJ, 512, 2 * VIT_H, 512, 2 * VIT_H, "model.subpatch_conv.proj.bias");
+            } else if (strcmp(nm, "model.subpatch_conv.conv.weight") == 0) {
+                // Conv2d 3x3 [out=512, in=512, kh=3, kw=3] -> permute to [out=512, kh*kw*in=4608] for im2col GEMM!
+                float *raw = st_load_f32(&sh, t, &n);
+                const StTensor *bt = st_find(&sh, "model.subpatch_conv.conv.bias");
+                assert(bt);
+                size_t bn = 0; float *b = st_load_f32(&sh, bt, &bn);
+                float *perm = malloc(512ull * 4608 * sizeof(float));
+                assert(perm);
+                for (int oc = 0; oc < 512; oc++) {
+                    for (int ic = 0; ic < 512; ic++) {
+                        for (int ky = 0; ky < 3; ky++) {
+                            for (int kx = 0; kx < 3; kx++) {
+                                float v = raw[((size_t)oc * 512 + ic) * 9 + ky * 3 + kx];
+                                perm[(size_t)oc * 4608 + (ky * 3 + kx) * 512 + ic] = v;
+                            }
+                        }
+                    }
+                }
+                uint64_t blen = 0; uint32_t boff = 0;
+                uint8_t *pk = pack_f16_w32_padded(perm, b, 512, 4608, 512, 4608, &blen, &boff);
+                uint64_t off = bo_append(&bos[M3K_BO_VISION], pk, blen);
+                add_entry(TID_GRD_CONV_W, M3K_BO_VISION, off, boff, M3K_FMT_F16W32, 512, 4608, blen);
+                free(pk); free(perm); free(raw); free(b);
             } else if (sscanf(nm, "model.vit.transformer.resblocks.%u.%63s", &L, field) == 2 && L < VIT_L) {
                 uint32_t base_tid = TID_VIT_BASE + L * TID_VIT_STRIDE;
                 char bname[160];
@@ -641,6 +696,7 @@ int main(int argc, char **argv) {
     hdr.seg_mask_id = 151953; hdr.center_patch_id = 151954; hdr.corr_patch_id = 151955;
     hdr.llm_split_layer = LLM_SPLIT;
     hdr.num_tensors = g_num_entries;
+    hdr.has_grounding = 1;
     hdr.tensor_table_off = 4096;
 
     uint64_t file_cur = (4096 + (uint64_t)g_num_entries * sizeof(M3kTensorEntry) + 4095ull) & ~4095ull;

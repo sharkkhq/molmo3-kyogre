@@ -22,6 +22,8 @@ enum {
     T_CONN_HEADS = 4, T_CONN_HD = 16, T_CONN_I = 128, T_CONN_POS = 9,
     T_LLM_L = 2, T_LLM_H = 128, T_LLM_I = 256, T_LLM_NQ = 4, T_LLM_NKV = 2, T_LLM_HD = 32,
     T_VOCAB = 512, T_MAX_POS = 256, T_SPLIT = 1,
+    // Tiny Phase 2 grounding dims (sub=64, q=64, s=64, l=4, n_locs=16, slk_h=128)
+    T_GRD_SUB = 64, T_GRD_Q = 64, T_GRD_S = 64, T_GRD_L = 4, T_GRD_LOCS = 16, T_GRD_SLK_H = 128,
     // Special token IDs in tiny vocab [384..511]
     T_EOS = 385, T_PAD = 384,
     T_IM_START = 400, T_IM_END = 401, T_IM_PATCH = 402, T_IM_COL = 403,
@@ -232,6 +234,21 @@ int main(int argc, char **argv) {
     float *c_w2 = emit_f16(TID_CONN_W2, M3K_BO_VISION, T_LLM_H, T_CONN_I, T_LLM_H, T_CONN_I, 0, NULL);
     float *c_w3 = emit_f16(TID_CONN_W3, M3K_BO_VISION, T_CONN_I, T_VIT_H, T_CONN_I, T_VIT_H, 0, NULL);
 
+    // Phase 2 Grounding weights (all in BO_VISION, matching convert_molmo3.c!)
+    float *g_xnorm = emit_f32(TID_GRD_XNORM, M3K_BO_VISION, 1, T_LLM_H, 1.0f, 0.1f);
+    float *g_pkb, *g_pk = emit_f16(TID_GRD_PATCH_K, M3K_BO_VISION, T_GRD_Q, T_LLM_H, T_GRD_Q, T_LLM_H, 1, &g_pkb);
+    float *g_pqb, *g_pq = emit_f16(TID_GRD_PATCH_Q, M3K_BO_VISION, T_GRD_Q, T_LLM_H, T_GRD_Q, T_LLM_H, 1, &g_pqb);
+    float *g_shb, *g_sh = emit_f16(TID_GRD_SUB_HID, M3K_BO_VISION, T_GRD_SUB, 2 * T_VIT_H, T_GRD_SUB, 2 * T_VIT_H, 1, &g_shb);
+    float *g_sqb, *g_sq = emit_f16(TID_GRD_SUB_Q,   M3K_BO_VISION, T_GRD_S, T_LLM_H, T_GRD_S, T_LLM_H, 1, &g_sqb);
+    float *g_lqb, *g_lq = emit_f16(TID_GRD_LOC_Q,   M3K_BO_VISION, T_GRD_LOCS, T_LLM_H, 64, T_LLM_H, 1, &g_lqb);
+    float *g_bsb, *g_bs = emit_f16(TID_GRD_BLD_SUB, M3K_BO_VISION, T_LLM_H, T_GRD_SUB, T_LLM_H, T_GRD_SUB, 1, &g_bsb);
+    float *g_bl = emit_f32(TID_GRD_BLD_LOC, M3K_BO_VISION, T_GRD_LOCS, T_LLM_H, 0.0f, 0.25f);
+    float *g_slk1 = emit_f16(TID_GRD_SLK_IN1, M3K_BO_VISION, 2 * T_GRD_SLK_H, T_GRD_SUB, 2 * T_GRD_SLK_H, T_GRD_SUB, 0, NULL);
+    float *g_slk2 = emit_f16(TID_GRD_SLK_IN2, M3K_BO_VISION, 2 * T_GRD_SLK_H, T_LLM_H,   2 * T_GRD_SLK_H, T_LLM_H,   0, NULL);
+    float *g_slkob, *g_slko = emit_f16(TID_GRD_SLK_OUT, M3K_BO_VISION, T_GRD_S + T_GRD_L * T_GRD_LOCS, T_GRD_SLK_H, T_GRD_S + T_GRD_L * T_GRD_LOCS, T_GRD_SLK_H, 1, &g_slkob);
+    float *g_cpb, *g_cp = emit_f16(TID_GRD_CONV_PROJ, M3K_BO_VISION, T_GRD_SUB, 2 * T_VIT_H, T_GRD_SUB, 2 * T_VIT_H, 1, &g_cpb);
+    float *g_cwb, *g_cw = emit_f16(TID_GRD_CONV_W,    M3K_BO_VISION, T_GRD_SUB, 9 * T_GRD_SUB, T_GRD_SUB, 9 * T_GRD_SUB, 1, &g_cwb);
+
     float *v_aln[T_VIT_L], *v_fln[T_VIT_L];
     float *v_wq[T_VIT_L], *v_wqb[T_VIT_L], *v_wk[T_VIT_L], *v_wkb[T_VIT_L], *v_wv[T_VIT_L], *v_wvb[T_VIT_L];
     float *v_wo[T_VIT_L], *v_wob[T_VIT_L], *v_w1[T_VIT_L], *v_w1b[T_VIT_L], *v_w2[T_VIT_L], *v_w2b[T_VIT_L];
@@ -308,7 +325,7 @@ int main(int argc, char **argv) {
     hdr.frame_start_id = T_FRAME_START; hdr.frame_end_id = T_FRAME_END;
     hdr.pt_patch_id = T_PT_PATCH; hdr.pt_sub_id = T_PT_SUB; hdr.pt_loc_id = T_PT_LOC;
     hdr.seg_mask_id = T_SEG_MASK; hdr.center_patch_id = T_CENTER; hdr.corr_patch_id = T_CORR;
-    hdr.llm_split_layer = T_SPLIT; hdr.num_tensors = g_nents; hdr.tensor_table_off = 4096;
+    hdr.llm_split_layer = T_SPLIT; hdr.num_tensors = g_nents; hdr.has_grounding = 1; hdr.tensor_table_off = 4096;
 
     uint64_t fcur = (4096 + (uint64_t)g_nents * sizeof(M3kTensorEntry) + 4095ull) & ~4095ull;
     for (int i = 0; i < 5; i++) {
@@ -329,9 +346,10 @@ int main(int argc, char **argv) {
     fclose(fm);
 
     // 2. Run Exact FP64 Reference Forward Pass on 1 synthetic crop (16 patches -> 4 pooled image tokens!)
-    // Prompt: [10, 20, LOW_START, IM_LOW, IM_LOW, IM_LOW, IM_LOW, IM_END, 30, 40] (10 tokens, vision span [2..7])
-    const int N_CROPS = 1, N_IMG_TOK = 4, PROMPT_LEN = 10;
-    uint32_t prompt[10] = {10, 20, T_LOW_START, T_IM_LOW, T_IM_LOW, T_IM_LOW, T_IM_LOW, T_IM_END, 30, 40};
+    // Prompt: [10, LOW_START, IM_LOW, IM_END, IM_START, IM_PATCH, IM_PATCH, IM_PATCH, IM_END, 30, 40, 50]
+    // (12 tokens, 1 low-res + 3 high-res image tokens, vision span [1..8] bidirectional!)
+    const int N_CROPS = 1, N_IMG_TOK = 4, PROMPT_LEN = 12;
+    uint32_t prompt[12] = {10, T_LOW_START, T_IM_LOW, T_IM_END, T_IM_START, T_IM_PATCH, T_IM_PATCH, T_IM_PATCH, T_IM_END, 30, 40, 50};
     int32_t token_pooling[4][4] = {{0, 1, 4, 5}, {2, 3, 6, 7}, {8, 9, 12, 13}, {10, 11, 14, -1}}; // test 1 padded slot!
     int32_t patch_pos[16][3];
     for (int i = 0; i < 16; i++) { patch_pos[i][0] = 0; patch_pos[i][1] = i / 4; patch_pos[i][2] = i % 4; }
@@ -458,7 +476,7 @@ int main(int argc, char **argv) {
     // 2d. Qwen3 Prefill + 5 Greedy Decode Steps (with exact KV cache & hybrid vision mask!)
     double *K_cache = calloc(T_LLM_L * T_MAX_POS * T_LLM_NKV * T_LLM_HD, sizeof(double));
     double *V_cache = calloc(T_LLM_L * T_MAX_POS * T_LLM_NKV * T_LLM_HD, sizeof(double));
-    uint32_t max_kv[10] = {0, 1, 7, 7, 7, 7, 7, 7, 8, 9}; // vision span [2..7] bidirectional!
+    uint32_t max_kv[12] = {0, 8, 8, 8, 8, 8, 8, 8, 8, 9, 10, 11}; // vision span [1..8] bidirectional!
     double *x = calloc(PROMPT_LEN * T_LLM_H, sizeof(double));
     int img_cursor = 0;
     for (int t = 0; t < PROMPT_LEN; t++) {
@@ -474,6 +492,10 @@ int main(int argc, char **argv) {
 
     double *first_logits = calloc(T_VOCAB, sizeof(double));
     uint32_t gen_tokens[5] = {0};
+    // Save prefill x_image (pre-ln_f hidden states at image token positions) and post-prefill KV snapshot
+    double *x_img_raw = calloc(N_IMG_TOK * T_LLM_H, sizeof(double));
+    double *K_snap = calloc(T_LLM_L * T_MAX_POS * T_LLM_NKV * T_LLM_HD, sizeof(double));
+    double *V_snap = calloc(T_LLM_L * T_MAX_POS * T_LLM_NKV * T_LLM_HD, sizeof(double));
 
     for (int step = 0; step < 5; step++) {
         int M = (step == 0) ? PROMPT_LEN : 1;
@@ -551,19 +573,223 @@ int main(int argc, char **argv) {
             }
             ref_lin(act, l_fo[l], NULL, x, M, T_LLM_H, T_LLM_I, 1);
         }
+        if (step == 0) {
+            int ic = 0;
+            for (int t = 0; t < PROMPT_LEN; t++) {
+                if (prompt[t] == T_IM_PATCH || prompt[t] == T_IM_LOW) {
+                    memcpy(x_img_raw + ic * T_LLM_H, x + t * T_LLM_H, T_LLM_H * sizeof(double));
+                    ic++;
+                }
+            }
+            memcpy(K_snap, K_cache, T_LLM_L * T_MAX_POS * T_LLM_NKV * T_LLM_HD * sizeof(double));
+            memcpy(V_snap, V_cache, T_LLM_L * T_MAX_POS * T_LLM_NKV * T_LLM_HD * sizeof(double));
+        }
         double last_n[T_LLM_H], logits[T_VOCAB];
         ref_rms(x + (M - 1) * T_LLM_H, ln_f, last_n, 1, T_LLM_H);
         ref_lin(last_n, lm_h, NULL, logits, 1, T_VOCAB, T_LLM_H, 0);
         if (step == 0) memcpy(first_logits, logits, T_VOCAB * sizeof(double));
         double bv = -1e30; uint32_t bi = 0;
         for (uint32_t v = 0; v < T_VOCAB; v++) {
-            if (v >= T_PT_PATCH && v <= T_CORR) continue; // Phase 1 grounding mask!
+            // Phase 2 normal-token mask: mask pt_sub, pt_loc, seg_mask, corr_patch (allow pt_patch & center)
+            if (v == T_PT_SUB || v == T_PT_LOC || v == T_SEG_MASK || v == T_CORR) continue;
             if (logits[v] > bv) { bv = logits[v]; bi = v; }
         }
         gen_tokens[step] = bi;
     }
 
-    // Write golden_tiny.bin
+    // 2e. Phase 2 Grounding Exact FP64 Reference (build_image_cache + forced pointing trace!)
+    //     subpatch_conv: proj(feats) -> gelu -> 3x3 conv (pad=1)
+    double *cp_out = calloc(T_VIT_NP * T_GRD_SUB, sizeof(double));
+    ref_lin(feats, g_cp, g_cpb, cp_out, T_VIT_NP, T_GRD_SUB, DVIT, 0);
+    for (int i = 0; i < T_VIT_NP * T_GRD_SUB; i++) {
+        double v = cp_out[i];
+        cp_out[i] = 0.5 * v * (1.0 + tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));
+    }
+    double *im2col = calloc(T_VIT_NP * 9 * T_GRD_SUB, sizeof(double));
+    for (int y = 0; y < T_VIT_GRID; y++) {
+        for (int ix = 0; ix < T_VIT_GRID; ix++) {
+            int p = y * T_VIT_GRID + ix;
+            for (int ky = 0; ky < 3; ky++) {
+                for (int kx = 0; kx < 3; kx++) {
+                    int sy = y + ky - 1, sx = ix + kx - 1;
+                    if (sy >= 0 && sy < T_VIT_GRID && sx >= 0 && sx < T_VIT_GRID) {
+                        int sp = sy * T_VIT_GRID + sx;
+                        memcpy(im2col + (p * 9 + ky * 3 + kx) * T_GRD_SUB,
+                               cp_out + sp * T_GRD_SUB, T_GRD_SUB * sizeof(double));
+                    }
+                }
+            }
+        }
+    }
+    double *conv_raw = calloc(T_VIT_NP * T_GRD_SUB, sizeof(double));
+    ref_lin(im2col, g_cw, g_cwb, conv_raw, T_VIT_NP, T_GRD_SUB, 9 * T_GRD_SUB, 0);
+    // Gather vit_features[P, 4, DVIT] * valid, then subpatch_hidden, plus conv_gathered * valid
+    double *vit_sub = calloc(N_IMG_TOK * 4 * T_GRD_SUB, sizeof(double));
+    double *vplusc  = calloc(N_IMG_TOK * 4 * T_GRD_SUB, sizeof(double));
+    for (int t = 0; t < N_IMG_TOK; t++) {
+        for (int s = 0; s < 4; s++) {
+            int pi = token_pooling[t][s];
+            double raw_v[2 * T_VIT_H];
+            if (pi >= 0) memcpy(raw_v, feats + pi * DVIT, DVIT * sizeof(double));
+            else memset(raw_v, 0, sizeof(raw_v));
+            double sh_out[T_GRD_SUB];
+            ref_lin(raw_v, g_sh, g_shb, sh_out, 1, T_GRD_SUB, DVIT, 0);
+            for (int c = 0; c < T_GRD_SUB; c++) {
+                vit_sub[(t * 4 + s) * T_GRD_SUB + c] = sh_out[c];
+                double cv = (pi >= 0) ? conv_raw[pi * T_GRD_SUB + c] : 0.0;
+                vplusc[(t * 4 + s) * T_GRD_SUB + c] = sh_out[c] + cv;
+            }
+        }
+    }
+    // x_image = x_norm(x_img_raw), image_pos_ids = [0, 0, 1, 2], is_high = [0, 1, 1, 1]
+    double *x_img = calloc(N_IMG_TOK * T_LLM_H, sizeof(double));
+    ref_rms(x_img_raw, g_xnorm, x_img, N_IMG_TOK, T_LLM_H);
+    int img_pos[4] = {0, 0, 1, 2};
+    int is_high[4] = {0, 1, 1, 1};
+    double *patch_k = calloc(N_IMG_TOK * T_GRD_Q, sizeof(double));
+    ref_lin(x_img, g_pk, g_pkb, patch_k, N_IMG_TOK, T_GRD_Q, T_LLM_H, 0);
+    for (int t = 0; t < N_IMG_TOK; t++) {
+        for (int j = 0; j < T_GRD_Q / 2; j++) {
+            double ang = (double)img_pos[t] / pow(50000.0, (double)(2 * j) / (double)T_GRD_Q);
+            double cs = cos(ang), sn = sin(ang);
+            double a = patch_k[t * T_GRD_Q + j], b = patch_k[t * T_GRD_Q + T_GRD_Q / 2 + j];
+            patch_k[t * T_GRD_Q + j] = a * cs - b * sn;
+            patch_k[t * T_GRD_Q + T_GRD_Q / 2 + j] = b * cs + a * sn;
+        }
+    }
+    // subpatch_loc_k(vplusc[t,s], x_img[t]) -> subpatch_k[t, s, T_GRD_S]
+    double *subpatch_k = calloc(N_IMG_TOK * 4 * T_GRD_S, sizeof(double));
+    for (int t = 0; t < N_IMG_TOK; t++) {
+        double w2_out[2 * T_GRD_SLK_H];
+        ref_lin(x_img + t * T_LLM_H, g_slk2, NULL, w2_out, 1, 2 * T_GRD_SLK_H, T_LLM_H, 0);
+        for (int s = 0; s < 4; s++) {
+            double w1_out[2 * T_GRD_SLK_H], act[T_GRD_SLK_H], out[T_GRD_S + T_GRD_L * T_GRD_LOCS];
+            ref_lin(vplusc + (t * 4 + s) * T_GRD_SUB, g_slk1, NULL, w1_out, 1, 2 * T_GRD_SLK_H, T_GRD_SUB, 0);
+            for (int c = 0; c < T_GRD_SLK_H; c++) {
+                double xv = w1_out[c] + w2_out[c];
+                double gv = w1_out[T_GRD_SLK_H + c] + w2_out[T_GRD_SLK_H + c];
+                act[c] = xv * (gv / (1.0 + exp(-gv)));
+            }
+            ref_lin(act, g_slko, g_slkob, out, 1, T_GRD_S + T_GRD_L * T_GRD_LOCS, T_GRD_SLK_H, 0);
+            memcpy(subpatch_k + (t * 4 + s) * T_GRD_S, out, T_GRD_S * sizeof(double));
+        }
+    }
+
+    // Run forced 4-step grounding trace from post-prefill KV snapshot:
+    //   step 0: feed T_CENTER  -> resolves grd_patch (always in {1,2,3})
+    //   step 1: feed T_PT_SUB  -> adds img_feats[grd_patch], resolves grd_sub, next == T_PT_LOC!
+    //   step 2: feed T_PT_LOC  -> adds build_sub(vit_sub[grd_patch, grd_sub]), resolves grd_loc
+    //   step 3: feed token 55  -> adds build_loc[grd_loc], produces grd_post_logits & grd_post_tok!
+    memcpy(K_cache, K_snap, T_LLM_L * T_MAX_POS * T_LLM_NKV * T_LLM_HD * sizeof(double));
+    memcpy(V_cache, V_snap, T_LLM_L * T_MAX_POS * T_LLM_NKV * T_LLM_HD * sizeof(double));
+    uint32_t grd_feed[4] = {T_CENTER, T_PT_SUB, T_PT_LOC, 55};
+    uint32_t grd_patch = 0, grd_sub = 0, grd_loc = 0, grd_post_tok = 0;
+    double grd_post_logits[T_VOCAB];
+    for (int gs = 0; gs < 4; gs++) {
+        int pos0 = PROMPT_LEN + gs;
+        uint32_t tid = grd_feed[gs];
+        for (int c = 0; c < T_LLM_H; c++) x[c] = wte_deq[tid * T_LLM_H + c];
+        if (gs == 1) {
+            for (int c = 0; c < T_LLM_H; c++) x[c] += img_feats[grd_patch * T_LLM_H + c];
+        } else if (gs == 2) {
+            double fb[T_LLM_H];
+            ref_lin(vit_sub + (grd_patch * 4 + grd_sub) * T_GRD_SUB, g_bs, g_bsb, fb, 1, T_LLM_H, T_GRD_SUB, 0);
+            for (int c = 0; c < T_LLM_H; c++) x[c] += fb[c];
+        } else if (gs == 3) {
+            for (int c = 0; c < T_LLM_H; c++) x[c] += g_bl[grd_loc * T_LLM_H + c];
+        }
+        // Single-token LLM forward
+        for (int l = 0; l < T_LLM_L; l++) {
+            double xn[T_LLM_H], qkv[256], ao[T_LLM_H];
+            ref_rms(x, l_an[l], xn, 1, T_LLM_H);
+            ref_lin(xn, l_ap[l], NULL, qkv, 1, (int)qkv_d, T_LLM_H, 0);
+            for (int h = 0; h < T_LLM_NQ + 2 * T_LLM_NKV; h++) {
+                double *ptr = qkv + h * T_LLM_HD;
+                if (h < T_LLM_NQ + T_LLM_NKV) {
+                    const float *nw = (h < T_LLM_NQ) ? l_qkn[l] : (l_qkn[l] + T_LLM_HD);
+                    double sq = 0.0; for (int j = 0; j < T_LLM_HD; j++) sq += ptr[j] * ptr[j];
+                    double inv = 1.0 / sqrt(sq / T_LLM_HD + 1e-6);
+                    for (int j = 0; j < T_LLM_HD / 2; j++) {
+                        double a = ptr[j] * inv * nw[j], b = ptr[j + T_LLM_HD / 2] * inv * nw[j + T_LLM_HD / 2];
+                        double ang = (double)pos0 / pow(1000000.0, (double)(2 * j) / (double)T_LLM_HD);
+                        double cs = cos(ang), sn = sin(ang);
+                        ptr[j] = a * cs - b * sn; ptr[j + T_LLM_HD / 2] = b * cs + a * sn;
+                    }
+                    if (h >= T_LLM_NQ)
+                        memcpy(K_cache + ((l * T_MAX_POS + pos0) * T_LLM_NKV + (h - T_LLM_NQ)) * T_LLM_HD, ptr, T_LLM_HD * sizeof(double));
+                } else {
+                    memcpy(V_cache + ((l * T_MAX_POS + pos0) * T_LLM_NKV + (h - T_LLM_NQ - T_LLM_NKV)) * T_LLM_HD, ptr, T_LLM_HD * sizeof(double));
+                }
+            }
+            for (int h = 0; h < T_LLM_NQ; h++) {
+                int kh = h / (T_LLM_NQ / T_LLM_NKV);
+                double *qp = qkv + h * T_LLM_HD, sc[T_MAX_POS], sm = -1e30, ss = 0.0;
+                for (int t = 0; t <= pos0; t++) {
+                    double *kp = K_cache + ((l * T_MAX_POS + t) * T_LLM_NKV + kh) * T_LLM_HD, dot = 0.0;
+                    for (int j = 0; j < T_LLM_HD; j++) dot += qp[j] * kp[j];
+                    sc[t] = dot / sqrt((double)T_LLM_HD); if (sc[t] > sm) sm = sc[t];
+                }
+                for (int t = 0; t <= pos0; t++) { sc[t] = exp(sc[t] - sm); ss += sc[t]; }
+                for (int j = 0; j < T_LLM_HD; j++) {
+                    double a = 0.0;
+                    for (int t = 0; t <= pos0; t++) a += (sc[t] / ss) * V_cache[((l * T_MAX_POS + t) * T_LLM_NKV + kh) * T_LLM_HD + j];
+                    ao[h * T_LLM_HD + j] = a;
+                }
+            }
+            ref_lin(ao, l_ao[l], NULL, x, 1, T_LLM_H, T_LLM_NQ * T_LLM_HD, 1);
+            double fn[T_LLM_H], ff[2 * T_LLM_I], act[T_LLM_I];
+            ref_rms(x, l_fn[l], fn, 1, T_LLM_H);
+            ref_lin(fn, l_fp[l], NULL, ff, 1, 2 * T_LLM_I, T_LLM_H, 0);
+            for (int c = 0; c < T_LLM_I; c++) {
+                double h = ff[c], g = ff[T_LLM_I + c];
+                act[c] = (g / (1.0 + exp(-g))) * h;
+            }
+            ref_lin(act, l_fo[l], NULL, x, 1, T_LLM_H, T_LLM_I, 1);
+        }
+        double hx[T_LLM_H];
+        ref_rms(x, g_xnorm, hx, 1, T_LLM_H);
+        if (gs == 0) {
+            double pq[T_GRD_Q];
+            ref_lin(hx, g_pq, g_pqb, pq, 1, T_GRD_Q, T_LLM_H, 0);
+            // rotate_by = 0 -> image_pos_ids[0] = 0 -> angle = 0 (identity)
+            double bv = -1e30;
+            for (int t = 0; t < N_IMG_TOK; t++) {
+                if (!is_high[t]) continue;
+                double dot = 0.0;
+                for (int j = 0; j < T_GRD_Q; j++) dot += patch_k[t * T_GRD_Q + j] * pq[j];
+                dot /= sqrt((double)T_GRD_Q);
+                if (dot > bv) { bv = dot; grd_patch = (uint32_t)t; }
+            }
+        } else if (gs == 1) {
+            double sqv[T_GRD_S];
+            ref_lin(hx, g_sq, g_sqb, sqv, 1, T_GRD_S, T_LLM_H, 0);
+            double bv = -1e30;
+            for (int s = 0; s < 4; s++) {
+                double dot = 0.0;
+                for (int j = 0; j < T_GRD_S; j++) dot += subpatch_k[(grd_patch * 4 + s) * T_GRD_S + j] * sqv[j];
+                dot /= sqrt((double)T_GRD_S);
+                if (dot > bv) { bv = dot; grd_sub = (uint32_t)s; }
+            }
+        } else if (gs == 2) {
+            double lqv[64];
+            ref_lin(hx, g_lq, g_lqb, lqv, 1, 64, T_LLM_H, 0);
+            double bv = -1e30;
+            for (int k = 0; k < T_GRD_LOCS; k++) {
+                if (lqv[k] > bv) { bv = lqv[k]; grd_loc = (uint32_t)k; }
+            }
+        } else {
+            double last_n[T_LLM_H];
+            ref_rms(x, ln_f, last_n, 1, T_LLM_H);
+            ref_lin(last_n, lm_h, NULL, grd_post_logits, 1, T_VOCAB, T_LLM_H, 0);
+            double bv = -1e30;
+            for (uint32_t v = 0; v < T_VOCAB; v++) {
+                if (v == T_PT_SUB || v == T_PT_LOC || v == T_SEG_MASK || v == T_CORR) continue;
+                if (grd_post_logits[v] > bv) { bv = grd_post_logits[v]; grd_post_tok = v; }
+            }
+        }
+    }
+
+    // Write golden_tiny.bin (Phase 1 fields + Phase 2 grounding oracle tail!)
     FILE *fg = fopen(gold_path, "wb");
     assert(fg);
     uint32_t meta[4] = {N_CROPS, N_IMG_TOK, PROMPT_LEN, 5};
@@ -580,10 +806,20 @@ int main(int argc, char **argv) {
     for (int i = 0; i < T_VOCAB; i++) log_f32[i] = (float)first_logits[i];
     fwrite(log_f32, 4, T_VOCAB, fg);
     fwrite(gen_tokens, 4, 5, fg);
+    // Phase 2 grounding golden tail: patch_k[4*64], triple+post_tok[4], post_logits[512]
+    float pk_f32[N_IMG_TOK * T_GRD_Q];
+    for (int i = 0; i < N_IMG_TOK * T_GRD_Q; i++) pk_f32[i] = (float)patch_k[i];
+    fwrite(pk_f32, 4, N_IMG_TOK * T_GRD_Q, fg);
+    uint32_t grd_gold[4] = {grd_patch, grd_sub, grd_loc, grd_post_tok};
+    fwrite(grd_gold, 4, 4, fg);
+    float glog_f32[T_VOCAB];
+    for (int i = 0; i < T_VOCAB; i++) glog_f32[i] = (float)grd_post_logits[i];
+    fwrite(glog_f32, 4, T_VOCAB, fg);
     fclose(fg);
 
-    printf("GENERATED %s (%u tensors) + %s | golden tokens = [%u, %u, %u, %u, %u]\n",
+    printf("GENERATED %s (%u tensors) + %s | golden tokens = [%u, %u, %u, %u, %u] | grd=(%u,%u,%u)->%u\n",
            m3k_path, g_nents, gold_path,
-           gen_tokens[0], gen_tokens[1], gen_tokens[2], gen_tokens[3], gen_tokens[4]);
+           gen_tokens[0], gen_tokens[1], gen_tokens[2], gen_tokens[3], gen_tokens[4],
+           grd_patch, grd_sub, grd_loc, grd_post_tok);
     return 0;
 }
