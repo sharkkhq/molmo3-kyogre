@@ -141,7 +141,7 @@ contract handle_chat_completions
     inputs    rdi, rsi, rdx
     outputs   none
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm11, flags
-    stack_max 1200
+    stack_max 1664
     stack_net 0
 end
 
@@ -149,7 +149,7 @@ contract handle_client
     inputs    rdi
     outputs   none
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm11, flags
-    stack_max 1400
+    stack_max 1920
     stack_net 0
 end
 

@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { uint8_t opaque[56416]; } M3Engine;
+typedef struct { uint8_t opaque[56576]; } M3Engine;
 
 extern int64_t k_eng_init(M3Engine *eng, const char *m3k_path);
 extern void    k_eng_destroy(M3Engine *eng);
@@ -41,6 +41,8 @@ int main(void) {
     uint32_t prompt[64], max_kv[64], gold_toks[16];
     int32_t pooling[64], pos_ids[128];
     float pixels[16 * 640], gold_img[4 * 128], gold_logits[512];
+    float gold_patch_k[4 * 64], gold_post_logits[512];
+    uint32_t gold_grd[4];
 
     assert(fread(prompt, 4, prompt_len, fg) == prompt_len);
     assert(fread(max_kv, 4, prompt_len, fg) == prompt_len);
@@ -50,20 +52,24 @@ int main(void) {
     assert(fread(gold_img, 4, n_img_tok * 128, fg) == n_img_tok * 128);
     assert(fread(gold_logits, 4, 512, fg) == 512);
     assert(fread(gold_toks, 4, n_gen, fg) == n_gen);
+    assert(fread(gold_patch_k, 4, n_img_tok * 64, fg) == n_img_tok * 64);
+    assert(fread(gold_grd, 4, 4, fg) == 4);
+    assert(fread(gold_post_logits, 4, 512, fg) == 512);
     fclose(fg);
 
     M3Engine *eng = calloc(1, sizeof(M3Engine));
     assert(eng);
     assert(k_eng_init(eng, "build/test_tiny.m3k") == 1);
 
-    // 1. Run bare-metal ViT + Connector on RX 6700 XT
+    // 1. Run bare-metal ViT + Connector + Phase 2 subpatch precompute on RX 6700 XT
     assert(k_eng_encode_image(eng, pixels, pooling, pos_ids, n_crops, n_img_tok) == 1);
 
     // Read image_features back from bo_scratch + off_img_feats (offsets from M3Engine layout)
-    uint64_t scratch_gpu_va = 0, off_img_feats = 0, off_logits = 0;
+    uint64_t scratch_gpu_va = 0, off_img_feats = 0, off_logits = 0, grd_host = 0;
     memcpy(&scratch_gpu_va, eng->opaque + 4520, 8);
-    memcpy(&off_img_feats,  eng->opaque + 5128, 8);
-    memcpy(&off_logits,     eng->opaque + 5152, 8);
+    memcpy(&off_img_feats,  eng->opaque + 5192, 8);
+    memcpy(&off_logits,     eng->opaque + 5216, 8);
+    memcpy(&grd_host,       eng->opaque + 5264, 8);
 
     float got_img[4 * 128];
     assert(k_eng_read_vram(eng, scratch_gpu_va + off_img_feats, got_img, sizeof(got_img)) == 1);
@@ -75,7 +81,7 @@ int main(void) {
     fflush(stdout);
     assert(img_cos > 0.9999 && img_me < 1e-3);
 
-    // 2. Run bare-metal Qwen3 prefill (hybrid bidirectional vision mask!)
+    // 2. Run bare-metal Qwen3 prefill (hybrid bidirectional vision mask + Phase 2 patch_k!)
     int64_t tok0 = k_eng_prefill(eng, prompt, max_kv, prompt_len, n_img_tok);
     assert(tok0 >= 0);
 
@@ -85,6 +91,13 @@ int main(void) {
     double log_cos = cosine_sim(got_logits, gold_logits, 512, &log_me);
     printf("Qwen3 Prefill first_logits:   cosine=%.8f max_abs_err=%.2e\n", log_cos, log_me);
     assert(log_cos > 0.9995 && log_me < 5e-3);
+
+    // Verify Phase 2 patch_k (with pointer RoPE theta=50000!) matches FP64 oracle!
+    const float *got_pk = (const float *)((const uint8_t *)grd_host + 4194304);
+    double pk_me = 0.0;
+    double pk_cos = cosine_sim(got_pk, gold_patch_k, n_img_tok * 64, &pk_me);
+    printf("Phase2 patch_k (ptr RoPE):    cosine=%.8f max_abs_err=%.2e\n", pk_cos, pk_me);
+    assert(pk_cos > 0.9995 && pk_me < 5e-3);
 
     // 3. Run 4 decode steps (1 PM4 IB per token!) and verify exact 5-token greedy match!
     uint32_t got_toks[16] = {0};
@@ -97,6 +110,35 @@ int main(void) {
     printf("Greedy tokens GOT : [%u, %u, %u, %u, %u]\n", got_toks[0], got_toks[1], got_toks[2], got_toks[3], got_toks[4]);
     printf("Greedy tokens GOLD: [%u, %u, %u, %u, %u]\n", gold_toks[0], gold_toks[1], gold_toks[2], gold_toks[3], gold_toks[4]);
     for (uint32_t s = 0; s < n_gen; s++) assert(got_toks[s] == gold_toks[s]);
+
+    // 4. Phase 2 Grounding forced pointing trace: re-prefill, then feed T_CENTER(418) -> T_PT_SUB(415) -> T_PT_LOC(416) -> 55!
+    assert(k_eng_prefill(eng, prompt, max_kv, prompt_len, n_img_tok) == (int64_t)gold_toks[0]);
+    int64_t g0 = k_eng_decode_step(eng, 418); // T_CENTER
+    assert(g0 >= 414 && g0 <= 418 && g0 != 417); // constrained to grounding tokens!
+    int64_t g1 = k_eng_decode_step(eng, 415); // T_PT_SUB
+    assert(g1 == 416);                        // forced T_PT_LOC!
+    int64_t g2 = k_eng_decode_step(eng, 416); // T_PT_LOC
+    assert(g2 >= 0);
+    uint32_t got_patch = 0, got_sub = 0, got_loc = 0, got_valid = 0;
+    memcpy(&got_patch, eng->opaque + 5336, 4);
+    memcpy(&got_sub,   eng->opaque + 5340, 4);
+    memcpy(&got_loc,   eng->opaque + 5344, 4);
+    memcpy(&got_valid, eng->opaque + 5372, 4);
+    assert(got_valid == 1);
+
+    int64_t g3 = k_eng_decode_step(eng, 55);  // normal token with location feedback!
+    assert(g3 >= 0);
+    float got_post_logits[512];
+    assert(k_eng_read_vram(eng, scratch_gpu_va + off_logits, got_post_logits, sizeof(got_post_logits)) == 1);
+    double pl_me = 0.0;
+    double pl_cos = cosine_sim(got_post_logits, gold_post_logits, 512, &pl_me);
+    printf("Phase2 Grounding GOT : (%u,%u,%u)->%ld | post_logits cos=%.8f max_err=%.2e\n",
+           got_patch, got_sub, got_loc, (long)g3, pl_cos, pl_me);
+    printf("Phase2 Grounding GOLD: (%u,%u,%u)->%u\n",
+           gold_grd[0], gold_grd[1], gold_grd[2], gold_grd[3]);
+    assert(got_patch == gold_grd[0] && got_sub == gold_grd[1] && got_loc == gold_grd[2]);
+    assert((uint32_t)g3 == gold_grd[3]);
+    assert(pl_cos > 0.9995 && pl_me < 5e-3);
 
     k_eng_destroy(eng);
     free(eng);
