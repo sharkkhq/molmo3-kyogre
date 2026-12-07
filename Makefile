@@ -7,7 +7,7 @@ BUILD_DIR  := build
 CC         ?= gcc
 CFLAGS     ?= -O3 -march=native -Wall -Wextra -pthread
 
-.PHONY: all clean check test test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep tools dirs
+.PHONY: all clean check test test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e tools dirs
 
 all: dirs tools
 
@@ -80,7 +80,17 @@ $(BUILD_DIR)/test_image_prep: tests/test_image_prep.c $(BUILD_DIR)/img_test_rt.o
 test-image-prep: $(BUILD_DIR)/test_image_prep
 	./$(BUILD_DIR)/test_image_prep
 
-test: check test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep
+$(BUILD_DIR)/engine_test_rt.o: tests/engine_test_rt.asm src/engine.asm src/gpu_dispatch.asm src/m3k_format.asm src/shaders/matmul.asm src/shaders/ops.asm src/shaders/attn.asm | dirs
+	$(KYOGRE) check --target sysv_x64 --emit obj --contracts -S $(STD_DIR) $<
+	$(KYOGRE) build --target sysv_x64 --emit obj -S $(STD_DIR) $< -o $@
+
+$(BUILD_DIR)/test_tiny_e2e: tests/test_tiny_e2e.c $(BUILD_DIR)/engine_test_rt.o | dirs
+	$(CC) $(CFLAGS) tests/test_tiny_e2e.c $(BUILD_DIR)/engine_test_rt.o -o $@ -lm
+
+test-tiny-e2e: test-tiny-gen $(BUILD_DIR)/test_tiny_e2e
+	./$(BUILD_DIR)/test_tiny_e2e
+
+test: check test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -583,3 +583,140 @@ shader compute argmax_part_f32, local=(256, 1, 1), shared=2048
     end
     end_shader
 end
+
+// ============================================================================
+// 6. vit_concat_2layers: Concatenate a[N, D] and b[N, D] -> out[N, 2*D]
+//    local=(256, 1, 1), grid=((D + 255)/256, N, 1)
+//    max_vreg = 9 -> FULLREGS = 24 (20 waves/SIMD32)
+// ============================================================================
+shader compute vit_concat_2layers, local=(256, 1, 1)
+    buffer a_buf   @ 0
+    buffer b_buf   @ 1
+    buffer out_buf @ 2
+    uniform u_d @ 0
+
+    let col  @ v0
+    let row  @ v1
+    let d    @ v2
+    let off  @ v3
+    let dst0 @ v4
+    let dst1 @ v5
+    let va   @ v6
+    let vb   @ v7
+    let t0   @ v8
+
+    col = global_id.x
+    row = wg_id.y
+    d   = u_d
+    if u32 col < d then
+        off  = row * d
+        off  = off + col
+        off  = off << 2
+        va   = load32 a_buf[off]
+        vb   = load32 b_buf[off]
+
+        dst0 = row * d
+        dst0 = dst0 << 1
+        dst0 = dst0 + col
+        dst1 = dst0 + d
+        dst0 = dst0 << 2
+        dst1 = dst1 << 2
+        store32 out_buf[dst0], va
+        store32 out_buf[dst1], vb
+    end
+    end_shader
+end
+
+// ============================================================================
+// 7. conn_gather_query: Molmo3 Connector Gather + PosBias-Before-Mean-Query
+//    buf0 = feats [N_tot, d_vit]
+//    buf1 = pos_bias [9, d_vit]
+//    buf2 = out_buf: to_pool [N_tok, 4, d_vit] @ 0, query [N_tok, d_vit] @ u_q_off
+//    buf3 = pool_buf [N_tok, 4] of i32 (-1 = padded slot)
+//    local=(256, 1, 1), grid=((d_vit + 255)/256, N_tok, 1)
+//    max_vreg = 16 -> FULLREGS = 40 (20 waves/SIMD32)
+// ============================================================================
+shader compute conn_gather_query, local=(256, 1, 1)
+    buffer feats_buf @ 0
+    buffer pb_buf    @ 1
+    buffer out_buf   @ 2
+    buffer pool_buf  @ 3
+    uniform u_dvit  @ 0
+    uniform u_q_off @ 1
+
+    let col    @ v0
+    let tok    @ v1
+    let dvit   @ v2
+    let s      @ v3
+    let four   @ v4
+    let zero   @ v5
+    let pi     @ v6
+    let val    @ v7
+    let pb     @ v8
+    let qsum   @ v9
+    let vcnt   @ v10
+    let off    @ v11
+    let p_off  @ v12
+    let tp_off @ v13
+    let one    @ v14
+    let t0     @ v15
+
+    col  = global_id.x
+    tok  = wg_id.y
+    dvit = u_dvit
+    if u32 col < dvit then
+        four  = 4
+        zero  = 0
+        one   = 1
+        qsum  = 0.0
+        vcnt  = 0
+
+        p_off  = tok << 4               // tok * 4 * 4 bytes
+        tp_off = tok << 2               // tok * 4
+        tp_off = tp_off * dvit
+        tp_off = tp_off + col
+        tp_off = tp_off << 2
+
+        s = 0
+        while u32 s < four do
+            pi = load32 pool_buf[p_off]
+            if s32 pi >= zero then
+                off  = pi * dvit
+                off  = off + col
+                off  = off << 2
+                val  = load32 feats_buf[off]
+                vcnt = vcnt + 1
+            else
+                val  = 0.0
+            end
+            // Exact Molmo3 quirk: add positional_embeddings.bias[s] BEFORE mean query (including padded slots!)
+            off = s * dvit
+            off = off + col
+            off = off << 2
+            pb  = load32 pb_buf[off]
+            val = fadd(val, pb)
+            store32 out_buf[tp_off], val
+            qsum = fadd(qsum, val)
+
+            t0     = dvit << 2
+            tp_off = tp_off + t0
+            p_off  = p_off + 4
+            s      = s + 1
+        end
+
+        if u32 vcnt < one then
+            vcnt = 1
+        end
+        pb   = u32_to_f32(vcnt)
+        pb   = frcp(pb)
+        qsum = fmul(qsum, pb)
+
+        off  = tok * dvit
+        off  = off + col
+        off  = off << 2
+        t0   = u_q_off
+        off  = off + t0
+        store32 out_buf[off], qsum
+    end
+    end_shader
+end
