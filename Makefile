@@ -7,9 +7,21 @@ BUILD_DIR  := build
 CC         ?= gcc
 CFLAGS     ?= -O3 -march=native -Wall -Wextra -pthread
 
-.PHONY: all clean check test test-gpu-gate test-matmul test-ops-attn dirs
+.PHONY: all clean check test test-gpu-gate test-matmul test-ops-attn test-tiny-gen tools dirs
 
-all: dirs
+all: dirs tools
+
+tools: $(BUILD_DIR)/convert_molmo3 $(BUILD_DIR)/gen_tiny_oracle
+
+$(BUILD_DIR)/convert_molmo3: tools/convert_molmo3.c tools/m3k_format.h | dirs
+	$(CC) $(CFLAGS) $< -o $@ -lm
+
+$(BUILD_DIR)/gen_tiny_oracle: tools/gen_tiny_oracle.c tools/m3k_format.h | dirs
+	$(CC) $(CFLAGS) $< -o $@ -lm
+
+test-tiny-gen: $(BUILD_DIR)/gen_tiny_oracle
+	./$(BUILD_DIR)/gen_tiny_oracle $(BUILD_DIR)/test_tiny.m3k $(BUILD_DIR)/golden_tiny.bin
+	$(KYOGRE) check --target sysv_x64 -S $(STD_DIR) src/m3k_format.asm
 
 dirs:
 	@mkdir -p $(BUILD_DIR)
@@ -48,7 +60,7 @@ check: dirs
 	@echo "Kyogre toolchain: $(KYOGRE)"
 	@test -x $(KYOGRE)
 
-test: check test-gpu-gate test-matmul test-ops-attn
+test: check test-gpu-gate test-matmul test-ops-attn test-tiny-gen
 
 clean:
 	rm -rf $(BUILD_DIR)
