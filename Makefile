@@ -7,7 +7,7 @@ BUILD_DIR  := build
 CC         ?= gcc
 CFLAGS     ?= -O3 -march=native -Wall -Wextra -pthread
 
-.PHONY: all clean check test dirs
+.PHONY: all clean check test test-gpu-gate dirs
 
 all: dirs
 
@@ -22,11 +22,17 @@ define ky_build_x86
 	@chmod +x $(2)
 endef
 
+$(BUILD_DIR)/test_gpu_gate: tests/test_gpu_gate.asm src/gpu_dispatch.asm | dirs
+	$(call ky_build_x86,$<,$@)
+
+test-gpu-gate: $(BUILD_DIR)/test_gpu_gate
+	./$(BUILD_DIR)/test_gpu_gate
+
 check: dirs
 	@echo "Kyogre toolchain: $(KYOGRE)"
 	@test -x $(KYOGRE)
 
-test: check
+test: check test-gpu-gate
 
 clean:
 	rm -rf $(BUILD_DIR)
