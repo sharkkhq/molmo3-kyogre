@@ -878,11 +878,11 @@ m3_engine_init:
         jmp .wbo_lp
     .wbo_done:
 
-        // 6. Compute derived scalars, max_ctx = min(hdr.max_pos, 8192), and allocate BO_KV
+        // 6. Compute derived scalars, max_ctx = min(hdr.max_pos, 16384), and allocate BO_KV
         mov eax, [rbx + M3Engine.hdr + m3k.M3kHeader.max_pos]
-        cmp eax, 8192
+        cmp eax, 16384
         jbe .ctx_ok
-        mov eax, 8192
+        mov eax, 16384
     .ctx_ok:
         mov [rbx + M3Engine.max_ctx], eax
         // kv_v_off = max_ctx * nkv * (hd / 2) * 4 = max_ctx * nkv * hd * 2

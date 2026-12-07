@@ -25,7 +25,7 @@
             "output": ["text"]
           },
           "limit": {
-            "context": 8192,
+            "context": 16384,
             "output": 2048
           }
         }
@@ -37,7 +37,7 @@
       "description": "Local visual verification using bare-metal Molmo3-8B on RX 6700 XT",
       "mode": "subagent",
       "model": "local-molmo3/molmo3-8b",
-      "system": "You are a precise UI visual verification assistant. Report exact visible text, layout alignment, clipping, colors, and visual defects concisely."
+      "system": "You are a precise UI visual verification assistant. Reply in plain text only, without XML tags. Report exact visible text, layout alignment, clipping, colors, and visual defects concisely."
     }
   }
 }

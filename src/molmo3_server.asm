@@ -42,7 +42,7 @@ PIXELS_CAP      = 20971520          // 20 MiB f32[9*729*640]
 PREP_SCR_CAP    = 25165824          // 24 MiB image prep scratch
 JSON_TOKS_CAP   = 65536             // 65,536 JSON DOM tokens (~1.5 MiB)
 STR_SCR_CAP     = 16777216          // 16 MiB string unescape / base64 scratch
-MAX_PROMPT_TOKS = 8192
+MAX_PROMPT_TOKS = 16384
 MAX_GEN_CAP     = 2048
 
 ehdr:
@@ -476,9 +476,9 @@ handle_chat_completions:
         lea rdi, [rsp + frame.doc]
         mov esi, eax
         call json.json_as_bool
-        test rdx, rdx
+        test rax, rax
         jz .chk_max_toks
-        mov [rsp + frame.stream], eax
+        mov [rsp + frame.stream], edx
 
     .chk_max_toks:
         // Read optional "max_tokens" or "max_completion_tokens"
@@ -498,15 +498,15 @@ handle_chat_completions:
         lea rdi, [rsp + frame.doc]
         mov esi, eax
         call json.json_as_u32
-        test rdx, rdx
+        test rax, rax
         jz .get_msgs
-        test eax, eax
+        test edx, edx
         jz .get_msgs
-        cmp eax, MAX_GEN_CAP
+        cmp edx, MAX_GEN_CAP
         jbe .mt_ok
-        mov eax, MAX_GEN_CAP
+        mov edx, MAX_GEN_CAP
     .mt_ok:
-        mov [rsp + frame.max_toks], eax
+        mov [rsp + frame.max_toks], edx
 
     .get_msgs:
         lea rdi, [rsp + frame.doc]
@@ -918,14 +918,6 @@ handle_chat_completions:
         lea rdx, [rel g_max_kv_buf]
         call build_hybrid_mask
 
-        // If streaming, send SSE HTTP headers immediately before decode loop
-        cmp dword [rsp + frame.stream], 0
-        je .do_prefill
-        mov rdi, [rsp + frame.fd]
-        lea rsi, [rel str_sse_hdr]
-        mov edx, str_sse_hdr_end - str_sse_hdr
-        call net.net_send_all
-
     .do_prefill:
         lea rdi, [rel g_eng]
         lea rsi, [rel g_prompt_ids]
@@ -937,6 +929,15 @@ handle_chat_completions:
         js .err_gpu
         mov [rsp + frame.cur_tok], rax
 
+        // If streaming, send SSE HTTP headers only AFTER prefill succeeded!
+        cmp dword [rsp + frame.stream], 0
+        je .init_gen
+        mov rdi, [rsp + frame.fd]
+        lea rsi, [rel str_sse_hdr]
+        mov edx, str_sse_hdr_end - str_sse_hdr
+        call net.net_send_all
+
+    .init_gen:
         mov qword [rsp + frame.utf8_len], 0
         mov qword [rsp + frame.total_out], 0
         mov dword [rsp + frame.gen_cnt], 0
