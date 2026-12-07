@@ -1,0 +1,142 @@
+// tests/test_image_prep.c — Exact Parity Verification of Bare-Metal Molmo3 Image Pipeline
+// Tests select_tiling, image_layout, patchify, SigLIP norm, token_pooling, patch_pos_ids,
+// and image token emission across 8 aspect ratios against exact processing_molmo3.py math!
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint32_t tile_h, tile_w, n_crops, resized_h, resized_w, map_h, map_w, grid_h, grid_w;
+    uint32_t n_global_tokens, n_high_tokens, n_total_tokens;
+} M3ImageLayout;
+
+typedef struct {
+    const uint8_t *rgba;
+    uint32_t width, height, max_crops, _pad0;
+    float   *out_pixels_f32;
+    int32_t *out_pooling;
+    int32_t *out_pos_ids;
+    uint8_t *scratch_rgb;
+    M3ImageLayout *out_layout;
+} M3PrepParams;
+
+typedef struct { uint64_t a, b; } U64Pair;
+
+extern U64Pair k_m3_select_tiling(uint32_t h, uint32_t w, uint32_t max_crops);
+extern int64_t k_m3_preprocess_rgba(const M3PrepParams *p);
+extern int64_t k_m3_emit_image_tokens(const M3ImageLayout *l, const uint32_t *sp, uint32_t *out, uint64_t cap);
+
+// Independent reference select_tiling matching processing_molmo3.py line 154
+static void ref_select_tiling(int h, int w, int max_crops, uint32_t *out_ti, uint32_t *out_tj) {
+    float eh = (float)(h - 112), ew = (float)(w - 112);
+    int ti_list[64], tj_list[64], cnt = 0;
+    for (int prod = 1; prod <= max_crops; prod++) {
+        for (int i = 1; i <= prod; i++) {
+            if (prod % i == 0) { ti_list[cnt] = i; tj_list[cnt] = prod / i; cnt++; }
+        }
+    }
+    if (eh <= 0 || ew <= 0) { *out_ti = 1; *out_tj = 1; return; }
+    float scales[64];
+    int all_lt = 1;
+    for (int k = 0; k < cnt; k++) {
+        float sh = (float)(ti_list[k] * 266) / eh;
+        float sw = (float)(tj_list[k] * 266) / ew;
+        scales[k] = sh < sw ? sh : sw;
+        if (scales[k] >= 1.0f) all_lt = 0;
+    }
+    int best = 0;
+    if (all_lt) {
+        for (int k = 1; k < cnt; k++) if (scales[k] > scales[best]) best = k;
+    } else {
+        float bv = 1e10f;
+        for (int k = 0; k < cnt; k++) {
+            float v = scales[k] < 1.0f ? 1e10f : scales[k];
+            if (v < bv) { bv = v; best = k; }
+        }
+    }
+    *out_ti = (uint32_t)ti_list[best];
+    *out_tj = (uint32_t)tj_list[best];
+}
+
+int main(void) {
+    // 1. Verify select_tiling across 8 diverse aspect ratios
+    const int cases[][2] = {
+        {1, 1}, {56, 56}, {378, 378}, {600, 800},
+        {1080, 1920}, {1920, 1080}, {100, 3000}, {720, 1280}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t rti = 0, rtj = 0;
+        ref_select_tiling(cases[i][0], cases[i][1], 8, &rti, &rtj);
+        U64Pair got = k_m3_select_tiling((uint32_t)cases[i][0], (uint32_t)cases[i][1], 8);
+        printf("TILING %4dx%-4d -> (%u, %u) [ref (%u, %u)]\n",
+               cases[i][0], cases[i][1], (uint32_t)got.a, (uint32_t)got.b, rti, rtj);
+        assert((uint32_t)got.a == rti && (uint32_t)got.b == rtj);
+    }
+
+    // 2. Full preprocessing test on synthetic 720x1280 solid-gradient RGBA image
+    const uint32_t W = 1280, H = 720;
+    uint8_t *rgba = malloc(W * H * 4);
+    for (uint32_t y = 0; y < H; y++) {
+        for (uint32_t x = 0; x < W; x++) {
+            uint8_t *p = rgba + (y * W + x) * 4;
+            p[0] = 255; // R -> +1.0 after SigLIP norm!
+            p[1] = 0;   // G -> -1.0 after SigLIP norm!
+            p[2] = 128; // B -> ~0.00392 after SigLIP norm!
+            p[3] = 255;
+        }
+    }
+    float   *pixels  = malloc(9ull * 729 * 640 * sizeof(float));
+    int32_t *pooling = malloc(4096 * 4 * sizeof(int32_t));
+    int32_t *pos_ids = malloc(9ull * 729 * 3 * sizeof(int32_t));
+    uint8_t *scratch = malloc(24 * 1024 * 1024);
+    M3ImageLayout lay = {0};
+
+    M3PrepParams pr = {
+        .rgba = rgba, .width = W, .height = H, .max_crops = 8,
+        .out_pixels_f32 = pixels, .out_pooling = pooling, .out_pos_ids = pos_ids,
+        .scratch_rgb = scratch, .out_layout = &lay
+    };
+    assert(k_m3_preprocess_rgba(&pr) == 1);
+    printf("PREP 1280x720: tiling=(%u,%u) n_crops=%u resized=%ux%u map=%ux%u grid=%ux%u total_img_toks=%u\n",
+           lay.tile_h, lay.tile_w, lay.n_crops, lay.resized_w, lay.resized_h,
+           lay.map_w, lay.map_h, lay.grid_w, lay.grid_h, lay.n_total_tokens);
+
+    assert(lay.tile_h == 2 && lay.tile_w == 4 && lay.n_crops == 9);
+    assert(lay.resized_h == 644 && lay.resized_w == 1176);
+    assert(lay.map_h == 46 && lay.map_w == 84);
+    assert(lay.grid_h == 23 && lay.grid_w == 42);
+    assert(lay.n_total_tokens == 196 + 23 * 42);
+
+    // Check SigLIP normalized pixel values + 588..639 zero padding on every crop!
+    for (uint32_t c = 0; c < lay.n_crops; c++) {
+        const float *p0 = pixels + (size_t)(c * 729) * 640;
+        assert(fabsf(p0[0] - 1.0f) < 1e-5f);
+        assert(fabsf(p0[1] - (-1.0f)) < 1e-5f);
+        assert(fabsf(p0[2] - (128.0f * 2.0f / 255.0f - 1.0f)) < 1e-5f);
+        for (int j = 588; j < 640; j++) assert(p0[j] == 0.0f);
+    }
+
+    // Check global pooling corner (13, 13): only top-left patch (26*27+26 = 728) is valid, others -1!
+    const int32_t *g_last = pooling + 195 * 4;
+    assert(g_last[0] == 728 && g_last[1] == -1 && g_last[2] == -1 && g_last[3] == -1);
+    // Check high-res first token (0, 0): crop 1 patches (0, 1, 27, 28) + 729
+    const int32_t *h_first = pooling + 196 * 4;
+    assert(h_first[0] == 729 && h_first[1] == 730 && h_first[2] == 756 && h_first[3] == 757);
+    // Check patch_pos_ids for crop 1 patch 0 == (1, 0, 0)
+    assert(pos_ids[729 * 3 + 0] == 1 && pos_ids[729 * 3 + 1] == 0 && pos_ids[729 * 3 + 2] == 0);
+
+    // Check image token emission count and layout
+    uint32_t sp[6] = {151940, 151942, 151937, 151936, 151938, 151939};
+    uint32_t toks[4096];
+    int64_t ntoks = k_m3_emit_image_tokens(&lay, sp, toks, 4096);
+    assert(ntoks == 200 + (int64_t)(lay.grid_w + 1) * lay.grid_h);
+    assert(toks[0] == 151940 && toks[1] == 151942 && toks[196] == 151942 && toks[197] == 151937 && toks[198] == 151936);
+    assert(toks[199 + lay.grid_w] == 151939 && toks[ntoks - 1] == 151937);
+
+    free(rgba); free(pixels); free(pooling); free(pos_ids); free(scratch);
+    printf("IMAGE_PREP_PASS\n");
+    return 0;
+}

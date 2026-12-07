@@ -7,7 +7,7 @@ BUILD_DIR  := build
 CC         ?= gcc
 CFLAGS     ?= -O3 -march=native -Wall -Wextra -pthread
 
-.PHONY: all clean check test test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer tools dirs
+.PHONY: all clean check test test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep tools dirs
 
 all: dirs tools
 
@@ -70,7 +70,17 @@ $(BUILD_DIR)/test_tokenizer: tests/test_tokenizer.c $(BUILD_DIR)/tok_test_rt.o |
 test-tokenizer: $(BUILD_DIR)/test_tokenizer
 	@if [ -f models/molmo3-8b.m3t ]; then ./$(BUILD_DIR)/test_tokenizer models/molmo3-8b.m3t; else echo "SKIP test-tokenizer (no models/molmo3-8b.m3t)"; fi
 
-test: check test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer
+$(BUILD_DIR)/img_test_rt.o: tests/img_test_rt.asm src/image_prep.asm | dirs
+	$(KYOGRE) check --target sysv_x64 --emit obj --contracts -S $(STD_DIR) $<
+	$(KYOGRE) build --target sysv_x64 --emit obj -S $(STD_DIR) $< -o $@
+
+$(BUILD_DIR)/test_image_prep: tests/test_image_prep.c $(BUILD_DIR)/img_test_rt.o | dirs
+	$(CC) $(CFLAGS) tests/test_image_prep.c $(BUILD_DIR)/img_test_rt.o -o $@ -lm
+
+test-image-prep: $(BUILD_DIR)/test_image_prep
+	./$(BUILD_DIR)/test_image_prep
+
+test: check test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep
 
 clean:
 	rm -rf $(BUILD_DIR)
