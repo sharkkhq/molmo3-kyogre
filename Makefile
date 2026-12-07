@@ -7,7 +7,7 @@ BUILD_DIR  := build
 CC         ?= gcc
 CFLAGS     ?= -O3 -march=native -Wall -Wextra -pthread
 
-.PHONY: all clean check test test-gpu-gate test-matmul dirs
+.PHONY: all clean check test test-gpu-gate test-matmul test-ops-attn dirs
 
 all: dirs
 
@@ -28,7 +28,7 @@ $(BUILD_DIR)/test_gpu_gate: tests/test_gpu_gate.asm src/gpu_dispatch.asm | dirs
 test-gpu-gate: $(BUILD_DIR)/test_gpu_gate
 	./$(BUILD_DIR)/test_gpu_gate
 
-$(BUILD_DIR)/gpu_test_rt.o: tests/gpu_test_rt.asm src/gpu_dispatch.asm src/shaders/matmul.asm | dirs
+$(BUILD_DIR)/gpu_test_rt.o: tests/gpu_test_rt.asm src/gpu_dispatch.asm src/shaders/matmul.asm src/shaders/ops.asm src/shaders/attn.asm | dirs
 	$(KYOGRE) check --target sysv_x64 --emit obj --contracts -S $(STD_DIR) $<
 	$(KYOGRE) build --target sysv_x64 --emit obj -S $(STD_DIR) $< -o $@
 
@@ -38,11 +38,17 @@ $(BUILD_DIR)/test_matmul_gpu: tests/test_matmul_gpu.c $(BUILD_DIR)/gpu_test_rt.o
 test-matmul: $(BUILD_DIR)/test_matmul_gpu
 	./$(BUILD_DIR)/test_matmul_gpu
 
+$(BUILD_DIR)/test_ops_attn_gpu: tests/test_ops_attn_gpu.c $(BUILD_DIR)/gpu_test_rt.o | dirs
+	$(CC) $(CFLAGS) tests/test_ops_attn_gpu.c $(BUILD_DIR)/gpu_test_rt.o -o $@ -lm
+
+test-ops-attn: $(BUILD_DIR)/test_ops_attn_gpu
+	./$(BUILD_DIR)/test_ops_attn_gpu
+
 check: dirs
 	@echo "Kyogre toolchain: $(KYOGRE)"
 	@test -x $(KYOGRE)
 
-test: check test-gpu-gate test-matmul
+test: check test-gpu-gate test-matmul test-ops-attn
 
 clean:
 	rm -rf $(BUILD_DIR)

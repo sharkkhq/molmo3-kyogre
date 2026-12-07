@@ -11,6 +11,8 @@ import "std/gpu/amd/compute.asm" as acs
 import "std/gpu/drm/amdgpu_rt.asm" as amdgpu
 import "molmo3/gpu_dispatch.asm" as gdisp
 import "molmo3/shaders/matmul.asm" as sh_mm
+import "molmo3/shaders/ops.asm" as sh_ops
+import "molmo3/shaders/attn.asm" as sh_attn
 
 export k_gpu_open, function
 export k_gpu_close, function
@@ -27,6 +29,8 @@ export k_gpu_dispatch, function
 export k_gpu_dma_copy, function
 export k_gpu_submit_wait, function
 export k_matmul_shaders, object
+export k_ops_shaders, object
+export k_attn_shaders, object
 
 region text, alloc, exec, align=16
 k_gpu_open:        jmp amdgpu.amdgpu_open_auto
@@ -68,6 +72,38 @@ sh_gemm_q4:
 align 256
 sh_gemm_f16:
     emit sh_mm.gemm_f16_tiled as amd_rdna2
+
+align 256
+sh_norm:
+    emit sh_ops.norm_f32 as amd_rdna2
+
+align 256
+sh_swiglu:
+    emit sh_ops.swiglu_f32 as amd_rdna2
+
+align 256
+sh_qk_rope:
+    emit sh_ops.qk_rms_rope_kv as amd_rdna2
+
+align 256
+sh_add_vec:
+    emit sh_ops.add_vec_f32 as amd_rdna2
+
+align 256
+sh_argmax:
+    emit sh_ops.argmax_part_f32 as amd_rdna2
+
+align 256
+sh_attn_gqa:
+    emit sh_attn.attn_gqa_f16kv as amd_rdna2
+
+align 256
+sh_attn_vit:
+    emit sh_attn.attn_vit_bidir as amd_rdna2
+
+align 256
+sh_attn_pool:
+    emit sh_attn.attn_conn_pool as amd_rdna2
 end
 
 region data, alloc, write, align=16
@@ -84,4 +120,30 @@ k_matmul_shaders:
 
     qword sh_gemm_f16
     dword sh_gemm_f16.SIZE, sh_gemm_f16.FULLREGS, sh_gemm_f16.CONSTVEC4S, sh_gemm_f16.LOCAL_X, sh_gemm_f16.LOCAL_Y, sh_gemm_f16.LOCAL_Z
+
+k_ops_shaders:
+    qword sh_norm
+    dword sh_norm.SIZE, sh_norm.FULLREGS, sh_norm.CONSTVEC4S, sh_norm.LOCAL_X, sh_norm.LOCAL_Y, sh_norm.LOCAL_Z
+
+    qword sh_swiglu
+    dword sh_swiglu.SIZE, sh_swiglu.FULLREGS, sh_swiglu.CONSTVEC4S, sh_swiglu.LOCAL_X, sh_swiglu.LOCAL_Y, sh_swiglu.LOCAL_Z
+
+    qword sh_qk_rope
+    dword sh_qk_rope.SIZE, sh_qk_rope.FULLREGS, sh_qk_rope.CONSTVEC4S, sh_qk_rope.LOCAL_X, sh_qk_rope.LOCAL_Y, sh_qk_rope.LOCAL_Z
+
+    qword sh_add_vec
+    dword sh_add_vec.SIZE, sh_add_vec.FULLREGS, sh_add_vec.CONSTVEC4S, sh_add_vec.LOCAL_X, sh_add_vec.LOCAL_Y, sh_add_vec.LOCAL_Z
+
+    qword sh_argmax
+    dword sh_argmax.SIZE, sh_argmax.FULLREGS, sh_argmax.CONSTVEC4S, sh_argmax.LOCAL_X, sh_argmax.LOCAL_Y, sh_argmax.LOCAL_Z
+
+k_attn_shaders:
+    qword sh_attn_gqa
+    dword sh_attn_gqa.SIZE, sh_attn_gqa.FULLREGS, sh_attn_gqa.CONSTVEC4S, sh_attn_gqa.LOCAL_X, sh_attn_gqa.LOCAL_Y, sh_attn_gqa.LOCAL_Z
+
+    qword sh_attn_vit
+    dword sh_attn_vit.SIZE, sh_attn_vit.FULLREGS, sh_attn_vit.CONSTVEC4S, sh_attn_vit.LOCAL_X, sh_attn_vit.LOCAL_Y, sh_attn_vit.LOCAL_Z
+
+    qword sh_attn_pool
+    dword sh_attn_pool.SIZE, sh_attn_pool.FULLREGS, sh_attn_pool.CONSTVEC4S, sh_attn_pool.LOCAL_X, sh_attn_pool.LOCAL_Y, sh_attn_pool.LOCAL_Z
 end

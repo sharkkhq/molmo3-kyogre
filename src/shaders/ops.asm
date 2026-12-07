@@ -1,0 +1,585 @@
+// src/shaders/ops.asm — Bare-Metal AMD RDNA 2 Norm, Activation, RoPE & Utility Shaders
+// Zero bytes emitted on import; explicitly emit each shader via `emit <name> as amd_rdna2`.
+
+// ============================================================================
+// 1. norm_f32: RMSNorm (u_mode=0) or LayerNorm with bias (u_mode=1)
+//    x_buf[M, D], w_buf[D] (+ bias[D] at D*4 if LayerNorm), out_buf[M, D]
+//    local=(256, 1, 1), shared=2048 B, grid=(M, 1, 1)
+//    max_vreg = 18 -> FULLREGS = 40 (20 waves/SIMD32)
+// ============================================================================
+shader compute norm_f32, local=(256, 1, 1), shared=2048
+    buffer x_buf   @ 0
+    buffer w_buf   @ 1
+    buffer out_buf @ 2
+    uniform u_d        @ 0
+    uniform u_eps_bits @ 1
+    uniform u_mode     @ 2      // 0 = RMSNorm, 1 = LayerNorm (with bias @ D*4)
+    uniform u_inv_d    @ 3      // f32 bits of (1.0 / D)
+
+    let tid     @ v0
+    let row     @ v1
+    let d       @ v2
+    let row_off @ v3
+    let i       @ v4
+    let off     @ v5
+    let x       @ v6
+    let acc     @ v7
+    let mean    @ v8
+    let inv_std @ v9
+    let w       @ v10
+    let b       @ v11
+    let s256    @ v12
+    let s1024   @ v13
+    let stride  @ v14
+    let zero    @ v15
+    let mode    @ v16
+    let t0      @ v17
+    let t1      @ v18
+
+    tid     = local_id.x
+    row     = wg_id.x
+    d       = u_d
+    mode    = u_mode
+    s256    = 256
+    s1024   = 1024
+    zero    = 0
+
+    // row_off = row * d * 4
+    row_off = row * d
+    row_off = row_off << 2
+
+    mean = 0.0
+
+    // If LayerNorm (mode != 0), pass 1: compute mean = sum(x) / D
+    if u32 mode ~= zero then
+        acc = 0.0
+        i   = tid
+        while u32 i < d do
+            off = i << 2
+            off = off + row_off
+            x   = load32 x_buf[off]
+            acc = fadd(acc, x)
+            i   = i + s256
+        end
+        off = tid << 2
+        store_shared32 [off], acc
+        barrier
+
+        stride = 128
+        while u32 stride > zero do
+            if u32 tid < stride then
+                t0  = tid + stride
+                t0  = t0 << 2
+                t1  = load_shared32 [t0]
+                acc = fadd(acc, t1)
+                store_shared32 [off], acc
+            end
+            barrier
+            stride = stride >> 1
+        end
+        mean = load_shared32 [zero]
+        t0   = u_inv_d
+        mean = fmul(mean, t0)
+    end
+
+    // Pass 2 (or Pass 1 for RMSNorm): sum((x - mean)^2)
+    acc = 0.0
+    i   = tid
+    while u32 i < d do
+        off = i << 2
+        off = off + row_off
+        x   = load32 x_buf[off]
+        x   = fsub(x, mean)
+        acc = fma(x, x, acc)
+        i   = i + s256
+    end
+    off = tid << 2
+    store_shared32 [off], acc
+    barrier
+
+    stride = 128
+    while u32 stride > zero do
+        if u32 tid < stride then
+            t0  = tid + stride
+            t0  = t0 << 2
+            t1  = load_shared32 [t0]
+            acc = fadd(acc, t1)
+            store_shared32 [off], acc
+        end
+        barrier
+        stride = stride >> 1
+    end
+
+    t0      = load_shared32 [zero]
+    t1      = u_inv_d
+    t0      = fmul(t0, t1)
+    t1      = u_eps_bits
+    t0      = fadd(t0, t1)
+    inv_std = frsq(t0)
+
+    // Normalize + scale (+ optional bias)
+    t1 = d << 2                         // byte offset to bias in w_buf
+    i  = tid
+    while u32 i < d do
+        off = i << 2
+        t0  = off + row_off
+        x   = load32 x_buf[t0]
+        x   = fsub(x, mean)
+        x   = fmul(x, inv_std)
+        w   = load32 w_buf[off]
+        x   = fmul(x, w)
+        if u32 mode ~= zero then
+            off = off + t1
+            b   = load32 w_buf[off]
+            x   = fadd(x, b)
+        end
+        store32 out_buf[t0], x
+        i = i + s256
+    end
+    end_shader
+end
+
+// ============================================================================
+// 2. swiglu_f32: Fused SwiGLU for Qwen3-8B (u_mode=0) & Connector (u_mode=1)
+//    u_mode=0: in_a is [M, 2*inter] split as [h, gate] -> out = silu(gate) * h
+//    u_mode=1: in_a is w1 [M, inter] (gate), in_b is w3 [M, inter] (h) -> out = silu(in_a) * in_b
+//    local=(256, 1, 1), grid=((M * inter + 255)/256, 1, 1)
+//    max_vreg = 15 -> FULLREGS = 24 (20 waves/SIMD32)
+// ============================================================================
+shader compute swiglu_f32, local=(256, 1, 1)
+    buffer in_a    @ 0
+    buffer in_b    @ 1
+    buffer out_buf @ 2
+    uniform u_m     @ 0
+    uniform u_inter @ 1
+    uniform u_mode  @ 2
+
+    let gid   @ v0
+    let m     @ v1
+    let inter @ v2
+    let total @ v3
+    let mode  @ v4
+    let zero  @ v5
+    let row   @ v6
+    let col   @ v7
+    let h     @ v8
+    let gate  @ v9
+    let s     @ v10
+    let off0  @ v11
+    let off1  @ v12
+    let inv_i @ v13
+
+    gid   = global_id.x
+    m     = u_m
+    inter = u_inter
+    total = m * inter
+    zero  = 0
+
+    if u32 gid < total then
+        mode = u_mode
+        if u32 mode == zero then
+            // Compute row = gid / inter, col = gid % inter using float reciprocal + correction
+            // (exact for total <= 16M since inter is a multiple of 64)
+            s     = u32_to_f32(gid)
+            inv_i = u32_to_f32(inter)
+            inv_i = frcp(inv_i)
+            s     = fmul(s, inv_i)
+            row   = f32_to_u32(s)
+            // Correct potential +/-1 rounding
+            off0  = row * inter
+            if u32 off0 > gid then
+                row  = row - 1
+                off0 = row * inter
+            end
+            col   = gid - off0
+            if u32 col >= inter then
+                row = row + 1
+                col = col - inter
+            end
+
+            // in_a[row, 0..inter-1] = h, in_a[row, inter..2*inter-1] = gate
+            off0 = row * inter
+            off0 = off0 << 1
+            off0 = off0 + col
+            off1 = off0 + inter
+            off0 = off0 << 2
+            off1 = off1 << 2
+            h    = load32 in_a[off0]
+            gate = load32 in_a[off1]
+        else
+            off0 = gid << 2
+            gate = load32 in_a[off0]
+            h    = load32 in_b[off0]
+        end
+
+        // silu(gate) = gate / (1 + exp2(clamp(-gate * log2(e), -40, 40)))
+        s    = fmul(gate, -1.44269504)
+        s    = fmax(s, -40.0)
+        s    = fmin(s, 40.0)
+        s    = fexp2(s)
+        s    = fadd(s, 1.0)
+        s    = frcp(s)
+        s    = fmul(gate, s)
+        s    = fmul(s, h)
+
+        off0 = gid << 2
+        store32 out_buf[off0], s
+    end
+    end_shader
+end
+
+// ============================================================================
+// 3. qk_rms_rope_kv: Fused Qwen3 per-head q_norm/k_norm + split-half RoPE + FP16 KV write
+//    buf0 = qkv_buf [M, (n_q + 2*n_kv) * head_dim] (Q updated in-place!)
+//    buf1 = param_buf: q_norm[hd] @ 0, k_norm[hd] @ hd*4, rope_cs[max_pos, hd/2, 2] @ u_rope_off
+//    buf2 = kv_buf: K_f16[max_ctx, n_kv, hd/2] @ 0, V_f16 @ u_v_off
+//    local=(64, 1, 1), shared=512 B, grid=(n_q + 2*n_kv, M, 1)
+//    Supports any even head_dim <= 128 (e.g. 128 for Molmo3-8B, 32 for Tiny-Molmo3).
+//    max_vreg = 26 -> FULLREGS = 40 (20 waves/SIMD32)
+// ============================================================================
+shader compute qk_rms_rope_kv, local=(64, 1, 1), shared=512
+    buffer qkv_buf   @ 0
+    buffer param_buf @ 1
+    buffer kv_buf    @ 2
+    uniform u_nq       @ 0
+    uniform u_nkv      @ 1
+    uniform u_hd       @ 2
+    uniform u_pos0     @ 3
+    uniform u_rope_off @ 4
+    uniform u_v_off    @ 5
+    uniform u_eps_bits @ 6
+
+    let tx       @ v0
+    let head     @ v1
+    let row      @ v2
+    let nq       @ v3
+    let nkv      @ v4
+    let hd       @ v5
+    let half_d   @ v6
+    let qkv_base @ v7
+    let x0       @ v8
+    let x1       @ v9
+    let sum_sq   @ v10
+    let inv_rms  @ v11
+    let cos_v    @ v12
+    let sin_v    @ v13
+    let r0       @ v14
+    let r1       @ v15
+    let off0     @ v16
+    let off1     @ v17
+    let nq_nkv   @ v18
+    let stride   @ v19
+    let zero     @ v20
+    let pos      @ v21
+    let t0       @ v22
+    let t1       @ v23
+    let pak      @ v24
+
+    tx     = local_id.x
+    head   = wg_id.x
+    row    = wg_id.y
+    nq     = u_nq
+    nkv    = u_nkv
+    hd     = u_hd
+    half_d = hd >> 1
+    zero   = 0
+    nq_nkv = nq + nkv
+
+    // qkv_base = (row * (nq + 2*nkv) + head) * hd * 4
+    t0       = nkv << 1
+    t0       = t0 + nq
+    t0       = row * t0
+    t0       = t0 + head
+    qkv_base = t0 * hd
+    qkv_base = qkv_base << 2
+
+    pos = u_pos0
+    pos = pos + row
+
+    if u32 head < nq_nkv then
+        // Q head (head < nq) or K head (nq <= head < nq + nkv)
+        // Load split-half pair (tx, tx + half_d)
+        if u32 tx < half_d then
+            off0   = tx << 2
+            off0   = off0 + qkv_base
+            t0     = half_d << 2
+            off1   = off0 + t0
+            x0     = load32 qkv_buf[off0]
+            x1     = load32 qkv_buf[off1]
+            sum_sq = fmul(x0, x0)
+            sum_sq = fma(x1, x1, sum_sq)
+        else
+            x0     = 0.0
+            x1     = 0.0
+            sum_sq = 0.0
+        end
+
+        // 64-thread LDS reduction for sum_sq (uniform barrier!)
+        t0 = tx << 2
+        store_shared32 [t0], sum_sq
+        barrier
+
+        stride = 32
+        while u32 stride > zero do
+            if u32 tx < stride then
+                t1     = tx + stride
+                t1     = t1 << 2
+                r0     = load_shared32 [t1]
+                sum_sq = fadd(sum_sq, r0)
+                store_shared32 [t0], sum_sq
+            end
+            barrier
+            stride = stride >> 1
+        end
+
+        r0      = load_shared32 [zero]
+        r1      = u32_to_f32(hd)
+        r1      = frcp(r1)
+        r0      = fmul(r0, r1)
+        r1      = u_eps_bits
+        r0      = fadd(r0, r1)
+        inv_rms = frsq(r0)
+
+        if u32 tx < half_d then
+            // Weight base: 0 for Q, hd*4 for K
+            if u32 head < nq then
+                t0 = 0
+            else
+                t0 = hd << 2
+            end
+            t1 = tx << 2
+            t1 = t1 + t0
+            r0 = load32 param_buf[t1]
+            x0 = fmul(x0, inv_rms)
+            x0 = fmul(x0, r0)
+
+            r1 = half_d << 2
+            t1 = t1 + r1
+            r0 = load32 param_buf[t1]
+            x1 = fmul(x1, inv_rms)
+            x1 = fmul(x1, r0)
+
+            // Load exact (cos, sin) from rope_cs[pos, tx, 0..1]
+            t0    = pos * half_d
+            t0    = t0 + tx
+            t0    = t0 << 3             // * 8 bytes per (cos, sin)
+            t1    = u_rope_off
+            t0    = t0 + t1
+            cos_v = load32 param_buf[t0]
+            t0    = t0 + 4
+            sin_v = load32 param_buf[t0]
+
+            // Split-half rotate_half: r0 = x0*cos - x1*sin, r1 = x1*cos + x0*sin
+            r0    = fmul(x0, cos_v)
+            r0    = fnma(x1, sin_v, r0)
+            r1    = fmul(x1, cos_v)
+            r1    = fma(x0, sin_v, r1)
+        end
+
+        if u32 head < nq then
+            // Store rotated Q in-place into qkv_buf
+            if u32 tx < half_d then
+                store32 qkv_buf[off0], r0
+                store32 qkv_buf[off1], r1
+            end
+        else
+            // K head: scatter into LDS[0..hd-1] so we can pack adjacent (2*tx, 2*tx+1) to FP16!
+            if u32 tx < half_d then
+                t0 = tx << 2
+                store_shared32 [t0], r0
+                t1 = tx + half_d
+                t1 = t1 << 2
+                store_shared32 [t1], r1
+            end
+            barrier
+            if u32 tx < half_d then
+                t0  = tx << 3           // (2*tx) * 4
+                x0  = load_shared32 [t0]
+                t0  = t0 + 4
+                x1  = load_shared32 [t0]
+                pak = pack_f16(x0, x1)
+
+                // kv_off = ((pos * nkv + (head - nq)) * half_d + tx) * 4
+                t0  = head - nq
+                t1  = pos * nkv
+                t1  = t1 + t0
+                t1  = t1 * half_d
+                t1  = t1 + tx
+                t1  = t1 << 2
+                store32 kv_buf[t1], pak
+            end
+        end
+    else
+        // V head (head >= nq + nkv): pack adjacent (2*tx, 2*tx+1) directly into V_cache FP16
+        if u32 tx < half_d then
+            off0 = tx << 3              // (2*tx) * 4
+            off0 = off0 + qkv_base
+            x0   = load32 qkv_buf[off0]
+            off0 = off0 + 4
+            x1   = load32 qkv_buf[off0]
+            pak  = pack_f16(x0, x1)
+
+            t0   = head - nq_nkv
+            t1   = pos * nkv
+            t1   = t1 + t0
+            t1   = t1 * half_d
+            t1   = t1 + tx
+            t1   = t1 << 2
+            t0   = u_v_off
+            t1   = t1 + t0
+            store32 kv_buf[t1], pak
+        end
+    end
+    end_shader
+end
+
+// ============================================================================
+// 4. add_vec_f32: dst[i] = a[i] + b[i % u_b_mod] (or b[i] if u_b_mod == 0)
+//    local=(256, 1, 1), grid=((u_total + 255)/256, 1, 1)
+//    max_vreg = 10 -> FULLREGS = 24 (20 waves/SIMD32)
+// ============================================================================
+shader compute add_vec_f32, local=(256, 1, 1)
+    buffer a_buf   @ 0
+    buffer b_buf   @ 1
+    buffer dst_buf @ 2
+    uniform u_total @ 0
+    uniform u_b_mod @ 1
+
+    let gid   @ v0
+    let total @ v1
+    let bmod  @ v2
+    let zero  @ v3
+    let off_a @ v4
+    let off_b @ v5
+    let va    @ v6
+    let vb    @ v7
+    let q     @ v8
+    let inv_m @ v9
+
+    gid   = global_id.x
+    total = u_total
+    zero  = 0
+
+    if u32 gid < total then
+        off_a = gid << 2
+        bmod  = u_b_mod
+        if u32 bmod == zero then
+            off_b = off_a
+        else
+            va    = u32_to_f32(gid)
+            inv_m = u32_to_f32(bmod)
+            inv_m = frcp(inv_m)
+            va    = fmul(va, inv_m)
+            q     = f32_to_u32(va)
+            off_b = q * bmod
+            if u32 off_b > gid then
+                q     = q - 1
+                off_b = q * bmod
+            end
+            off_b = gid - off_b
+            if u32 off_b >= bmod then
+                off_b = off_b - bmod
+            end
+            off_b = off_b << 2
+        end
+        va = load32 a_buf[off_a]
+        vb = load32 b_buf[off_b]
+        va = fadd(va, vb)
+        store32 dst_buf[off_a], va
+    end
+    end_shader
+end
+
+// ============================================================================
+// 5. argmax_part_f32: Reduces logits[N] into 256 (val, idx) pairs in out_buf
+//    Optionally masks token IDs in [u_mask_lo, u_mask_hi] (set mask_lo > mask_hi to disable).
+//    local=(256, 1, 1), shared=2048 B, grid=(256, 1, 1)
+//    max_vreg = 16 -> FULLREGS = 40 (20 waves/SIMD32)
+// ============================================================================
+shader compute argmax_part_f32, local=(256, 1, 1), shared=2048
+    buffer in_buf  @ 0
+    buffer out_buf @ 1
+    uniform u_n       @ 0
+    uniform u_mask_lo @ 1
+    uniform u_mask_hi @ 2
+
+    let tid     @ v0
+    let wg      @ v1
+    let idx     @ v2
+    let n       @ v3
+    let step    @ v4
+    let best_v  @ v5
+    let best_i  @ v6
+    let val     @ v7
+    let off     @ v8
+    let mlo     @ v9
+    let mhi     @ v10
+    let stride  @ v11
+    let zero    @ v12
+    let s1024   @ v13
+    let o_v     @ v14
+    let o_i     @ v15
+    let t0      @ v16
+
+    tid    = local_id.x
+    wg     = wg_id.x
+    n      = u_n
+    mlo    = u_mask_lo
+    mhi    = u_mask_hi
+    step   = 65536                      // 256 WGs * 256 threads
+    zero   = 0
+    s1024  = 1024
+
+    best_v = -1.0e30
+    best_i = 0
+
+    idx = global_id.x
+    while u32 idx < n do
+        off = idx << 2
+        val = load32 in_buf[off]
+        if u32 idx >= mlo then
+            if u32 idx <= mhi then
+                val = -1.0e30
+            end
+        end
+        if f32 val > best_v then
+            best_v = val
+            best_i = idx
+        end
+        idx = idx + step
+    end
+
+    off = tid << 2
+    store_shared32 [off], best_v
+    t0  = off + s1024
+    store_shared32 [t0], best_i
+    barrier
+
+    stride = 128
+    while u32 stride > zero do
+        if u32 tid < stride then
+            t0  = tid + stride
+            t0  = t0 << 2
+            o_v = load_shared32 [t0]
+            t0  = t0 + s1024
+            o_i = load_shared32 [t0]
+            if f32 o_v > best_v then
+                best_v = o_v
+                best_i = o_i
+            end
+            store_shared32 [off], best_v
+            t0 = off + s1024
+            store_shared32 [t0], best_i
+        end
+        barrier
+        stride = stride >> 1
+    end
+
+    if u32 tid == zero then
+        t0 = wg << 3                    // 8 bytes per (val, idx) pair
+        store32 out_buf[t0], best_v
+        t0 = t0 + 4
+        store32 out_buf[t0], best_i
+    end
+    end_shader
+end
