@@ -1,0 +1,11 @@
+build/
+models/
+*.m3k
+*.m3t
+*.safetensors
+*.bin
+*.o
+*.lst
+*.map
+*.png
+!tests/fixtures/*.png
