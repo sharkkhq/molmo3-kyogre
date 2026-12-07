@@ -493,15 +493,17 @@ end
 // ============================================================================
 // 5. argmax_part_f32: Reduces logits[N] into 256 (val, idx) pairs in out_buf
 //    Optionally masks token IDs in [u_mask_lo, u_mask_hi] (set mask_lo > mask_hi to disable).
+//    If u_mask_bits != 0, masks idx in [mlo..mhi] iff (u_mask_bits >> (idx - mlo)) & 1 != 0.
 //    local=(256, 1, 1), shared=2048 B, grid=(256, 1, 1)
-//    max_vreg = 16 -> FULLREGS = 40 (20 waves/SIMD32)
+//    max_vreg = 17 -> FULLREGS = 40 (20 waves/SIMD32)
 // ============================================================================
 shader compute argmax_part_f32, local=(256, 1, 1), shared=2048
     buffer in_buf  @ 0
     buffer out_buf @ 1
-    uniform u_n       @ 0
-    uniform u_mask_lo @ 1
-    uniform u_mask_hi @ 2
+    uniform u_n         @ 0
+    uniform u_mask_lo   @ 1
+    uniform u_mask_hi   @ 2
+    uniform u_mask_bits @ 3
 
     let tid     @ v0
     let wg      @ v1
@@ -520,12 +522,14 @@ shader compute argmax_part_f32, local=(256, 1, 1), shared=2048
     let o_v     @ v14
     let o_i     @ v15
     let t0      @ v16
+    let mbits   @ v17
 
     tid    = local_id.x
     wg     = wg_id.x
     n      = u_n
     mlo    = u_mask_lo
     mhi    = u_mask_hi
+    mbits  = u_mask_bits
     step   = 65536                      // 256 WGs * 256 threads
     zero   = 0
     s1024  = 1024
@@ -539,7 +543,20 @@ shader compute argmax_part_f32, local=(256, 1, 1), shared=2048
         val = load32 in_buf[off]
         if u32 idx >= mlo then
             if u32 idx <= mhi then
-                val = -1.0e30
+                if u32 mbits == zero then
+                    val = -1.0e30
+                else
+                    o_v = idx - mlo
+                    o_i = mbits
+                    while u32 o_v > zero do
+                        o_i = o_i >> 1
+                        o_v = o_v - 1
+                    end
+                    o_i = o_i & 1
+                    if u32 o_i ~= zero then
+                        val = -1.0e30
+                    end
+                end
             end
         end
         if f32 val > best_v then
@@ -717,6 +734,151 @@ shader compute conn_gather_query, local=(256, 1, 1)
         t0   = u_q_off
         off  = off + t0
         store32 out_buf[off], qsum
+    end
+    end_shader
+end
+
+// ============================================================================
+// 8. grd_im2col_3x3: Phase 2 Subpatch 3x3 Conv im2col (pad=1, stride=1) per crop
+//    buf0 = in_buf  [grid, grid, C]
+//    buf1 = out_buf [grid*grid, 9*C] (layout: [patch, ky*3+kx, col])
+//    local=(256, 1, 1), grid=((C + 255)/256, grid, grid)
+//    max_vreg = 15 -> FULLREGS = 24 (20 waves/SIMD32)
+// ============================================================================
+shader compute grd_im2col_3x3, local=(256, 1, 1)
+    buffer in_buf  @ 0
+    buffer out_buf @ 1
+    uniform u_grid @ 0
+    uniform u_c    @ 1
+
+    let col    @ v0
+    let py     @ v1
+    let px     @ v2
+    let grid   @ v3
+    let cdim   @ v4
+    let ky     @ v5
+    let kx     @ v6
+    let three  @ v7
+    let one    @ v8
+    let sy     @ v9
+    let sx     @ v10
+    let dst_o  @ v11
+    let src_o  @ v12
+    let cbytes @ v13
+    let val    @ v14
+
+    col  = global_id.x
+    py   = wg_id.y
+    px   = wg_id.z
+    grid = u_grid
+    cdim = u_c
+
+    if u32 col < cdim then
+        three  = 3
+        one    = 1
+        cbytes = cdim << 2
+
+        // dst_o = (((py * grid + px) * 9) * cdim + col) * 4
+        dst_o = py * grid
+        dst_o = dst_o + px
+        src_o = dst_o << 3
+        dst_o = dst_o + src_o           // * 9
+        dst_o = dst_o * cdim
+        dst_o = dst_o + col
+        dst_o = dst_o << 2
+
+        ky = 0
+        while u32 ky < three do
+            kx = 0
+            while u32 kx < three do
+                val = 0.0
+                sy  = py + ky
+                if u32 sy >= one then
+                    if u32 sy <= grid then
+                        sx = px + kx
+                        if u32 sx >= one then
+                            if u32 sx <= grid then
+                                sy    = sy - 1
+                                sx    = sx - 1
+                                src_o = sy * grid
+                                src_o = src_o + sx
+                                src_o = src_o * cdim
+                                src_o = src_o + col
+                                src_o = src_o << 2
+                                val   = load32 in_buf[src_o]
+                            end
+                        end
+                    end
+                end
+                store32 out_buf[dst_o], val
+                dst_o = dst_o + cbytes
+                kx    = kx + 1
+            end
+            ky = ky + 1
+        end
+    end
+    end_shader
+end
+
+// ============================================================================
+// 9. grd_gather_sub: Phase 2 Gather vit_sub[P*4, sub] & vplusc[P*4, sub]
+//    buf0 = src_buf:  sub_raw[n_tot, sub] @ 0, conv_raw[n_tot, sub] @ u_conv_off
+//    buf1 = bias_buf: subpatch_hidden.bias[sub] @ 0
+//    buf2 = dst_buf:  vit_sub[P*4, sub] @ 0, vplusc[P*4, sub] @ u_vc_off
+//    buf3 = pool_buf: pooling_i32[P*4]
+//    local=(256, 1, 1), grid=((sub + 255)/256, P*4, 1)
+//    max_vreg = 11 -> FULLREGS = 24 (20 waves/SIMD32)
+// ============================================================================
+shader compute grd_gather_sub, local=(256, 1, 1)
+    buffer src_buf  @ 0
+    buffer bias_buf @ 1
+    buffer dst_buf  @ 2
+    buffer pool_buf @ 3
+    uniform u_sub      @ 0
+    uniform u_conv_off @ 1
+    uniform u_vc_off   @ 2
+
+    let col   @ v0
+    let slot  @ v1
+    let sdim  @ v2
+    let zero  @ v3
+    let pi    @ v4
+    let off   @ v5
+    let coff  @ v6
+    let vs    @ v7
+    let vc    @ v8
+    let cv    @ v9
+    let t0    @ v10
+
+    col  = global_id.x
+    slot = wg_id.y
+    sdim = u_sub
+    zero = 0
+
+    if u32 col < sdim then
+        off = slot << 2
+        pi  = load32 pool_buf[off]
+        if s32 pi >= zero then
+            off  = pi * sdim
+            off  = off + col
+            off  = off << 2
+            vs   = load32 src_buf[off]
+            t0   = u_conv_off
+            coff = off + t0
+            cv   = load32 src_buf[coff]
+            vc   = fadd(vs, cv)
+        else
+            off = col << 2
+            vs  = load32 bias_buf[off]
+            vc  = vs
+        end
+        off = slot * sdim
+        off = off + col
+        off = off << 2
+        store32 dst_buf[off], vs
+        t0  = u_vc_off
+        off = off + t0
+        store32 dst_buf[off], vc
     end
     end_shader
 end

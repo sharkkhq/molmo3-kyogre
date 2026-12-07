@@ -94,6 +94,14 @@ sh_argmax:
     emit sh_ops.argmax_part_f32 as amd_rdna2
 
 align 256
+sh_grd_im2col:
+    emit sh_ops.grd_im2col_3x3 as amd_rdna2
+
+align 256
+sh_grd_gather:
+    emit sh_ops.grd_gather_sub as amd_rdna2
+
+align 256
 sh_attn_gqa:
     emit sh_attn.attn_gqa_f16kv as amd_rdna2
 
@@ -136,6 +144,12 @@ k_ops_shaders:
 
     qword sh_argmax
     dword sh_argmax.SIZE, sh_argmax.FULLREGS, sh_argmax.CONSTVEC4S, sh_argmax.LOCAL_X, sh_argmax.LOCAL_Y, sh_argmax.LOCAL_Z
+
+    qword sh_grd_im2col
+    dword sh_grd_im2col.SIZE, sh_grd_im2col.FULLREGS, sh_grd_im2col.CONSTVEC4S, sh_grd_im2col.LOCAL_X, sh_grd_im2col.LOCAL_Y, sh_grd_im2col.LOCAL_Z
+
+    qword sh_grd_gather
+    dword sh_grd_gather.SIZE, sh_grd_gather.FULLREGS, sh_grd_gather.CONSTVEC4S, sh_grd_gather.LOCAL_X, sh_grd_gather.LOCAL_Y, sh_grd_gather.LOCAL_Z
 
 k_attn_shaders:
     qword sh_attn_gqa

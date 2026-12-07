@@ -37,7 +37,7 @@ extern int64_t k_gpu_ib_end(AmdPm4Stream *s);
 extern int64_t k_gpu_dispatch(AmdPm4Stream *s, const AmdCsDispatchDesc *d, uint32_t flags);
 extern int64_t k_gpu_submit_wait(AmdgpuDevice *dev, uint64_t ib_va, uint32_t ib_bytes);
 
-extern const ShaderBlob k_ops_shaders[5];
+extern const ShaderBlob k_ops_shaders[7];
 extern const ShaderBlob k_attn_shaders[3];
 
 static uint32_t g_rng = 0xCAFEBABEu;
@@ -69,10 +69,10 @@ int main(void) {
 
     GpuSlab sh_slab, gtt_slab;
     assert(k_gpu_bo_alloc(&dev, 131072, GPU_MEM_HOST_VISIBLE | GPU_MEM_HOST_COHERENT | GPU_MEM_SHADER_CODE, &sh_slab) == 0);
-    assert(k_gpu_bo_alloc(&dev, 16 * 1024 * 1024, GPU_MEM_HOST_VISIBLE | GPU_MEM_HOST_COHERENT | GPU_MEM_STORAGE_BUF, &gtt_slab) == 0);
+    assert(k_gpu_bo_alloc(&dev, 32 * 1024 * 1024, GPU_MEM_HOST_VISIBLE | GPU_MEM_HOST_COHERENT | GPU_MEM_STORAGE_BUF, &gtt_slab) == 0);
 
-    uint64_t ops_va[5], attn_va[3], off = 0;
-    for (int i = 0; i < 5; i++) {
+    uint64_t ops_va[7], attn_va[3], off = 0;
+    for (int i = 0; i < 7; i++) {
         memcpy((uint8_t *)sh_slab.cpu_va + off, k_ops_shaders[i].code, k_ops_shaders[i].size);
         ops_va[i] = sh_slab.gpu_va + off;
         off = (off + k_ops_shaders[i].size + 255) & ~255ull;
@@ -437,6 +437,97 @@ int main(void) {
         }
         printf("PASS argmax_part  (V=%u, mask=[151950..151955]): winner=%u (val=%.1f)\n", V, best_i, best_v);
         assert(best_i == 42137 && fabsf(best_v - 123.5f) < 1e-6f);
+
+        // Bitmask mode: mask bits 1,2,3,5 (0x2E) -> 151950 (bit 0) ALLOWED and wins!
+        d.uniforms[3] = 0x2Eu;
+        run_one(&dev, ib_cpu, ib_gpu, &d);
+        best_v = -1e30f; best_i = 0;
+        for (uint32_t i = 0; i < 256; i++) {
+            float v; memcpy(&v, &OUT[i * 2], 4);
+            if (v > best_v) { best_v = v; best_i = OUT[i * 2 + 1]; }
+        }
+        printf("PASS argmax_bits  (mask_bits=0x2E): winner=%u (val=%.1f)\n", best_i, best_v);
+        assert(best_i == 151950 && fabsf(best_v - 999.0f) < 1e-6f);
+    }
+
+    // 7. Phase 2 grd_im2col_3x3 (grid=27, C=512 -> 729 x 4608)
+    {
+        uint32_t G = 27, C = 512;
+        float *IN  = (float *)stg_cpu;
+        float *OUT = (float *)(stg_cpu + 4 * 1024 * 1024);
+        for (uint32_t i = 0; i < G * G * C; i++) IN[i] = randf();
+        memset(OUT, 0xCC, G * G * 9 * C * sizeof(float));
+
+        AmdCsDispatchDesc d = {0};
+        d.shader_gpu_va = ops_va[5];
+        d.vgprs = k_ops_shaders[5].vgprs; d.lds_blocks = k_ops_shaders[5].lds_blocks;
+        d.local_x = k_ops_shaders[5].lx; d.local_y = 1; d.local_z = 1;
+        d.grid_x = (C + 255) / 256; d.grid_y = G; d.grid_z = G;
+        d.buf_va[0] = stg_gpu; d.buf_va[1] = stg_gpu + 4 * 1024 * 1024;
+        d.uniforms[0] = G; d.uniforms[1] = C;
+        run_one(&dev, ib_cpu, ib_gpu, &d);
+
+        double max_err = 0.0;
+        for (uint32_t py = 0; py < G; py++) {
+            for (uint32_t px = 0; px < G; px++) {
+                uint32_t p = py * G + px;
+                for (int ky = 0; ky < 3; ky++) {
+                    for (int kx = 0; kx < 3; kx++) {
+                        int sy = (int)py + ky - 1, sx = (int)px + kx - 1;
+                        for (uint32_t c = 0; c < C; c++) {
+                            float ref = (sy >= 0 && sy < (int)G && sx >= 0 && sx < (int)G)
+                                      ? IN[((uint32_t)sy * G + (uint32_t)sx) * C + c] : 0.0f;
+                            float got = OUT[(p * 9 + (uint32_t)(ky * 3 + kx)) * C + c];
+                            double e = fabs((double)got - (double)ref);
+                            if (e > max_err) max_err = e;
+                        }
+                    }
+                }
+            }
+        }
+        printf("PASS grd_im2col   (grid=%u, C=%u): max_abs_err=%.2e\n", G, C, max_err);
+        assert(max_err == 0.0);
+    }
+
+    // 8. Phase 2 grd_gather_sub (P=8, S=4, sub=512, with padded -1 slots!)
+    {
+        uint32_t N_TOT = 64, P = 8, SUB = 512;
+        uint32_t conv_off = N_TOT * SUB * 4;
+        uint32_t vc_off   = P * 4 * SUB * 4;
+        float *SRC   = (float *)stg_cpu;
+        float *BIAS  = (float *)(stg_cpu + 1024 * 1024);
+        float *DST   = (float *)(stg_cpu + 2 * 1024 * 1024);
+        int32_t *PL  = (int32_t *)(stg_cpu + 4 * 1024 * 1024);
+        for (uint32_t i = 0; i < 2 * N_TOT * SUB; i++) SRC[i] = randf();
+        for (uint32_t i = 0; i < SUB; i++) BIAS[i] = randf();
+        for (uint32_t s = 0; s < P * 4; s++) PL[s] = (s % 7 == 6) ? -1 : (int32_t)((s * 3) % N_TOT);
+
+        AmdCsDispatchDesc d = {0};
+        d.shader_gpu_va = ops_va[6];
+        d.vgprs = k_ops_shaders[6].vgprs; d.lds_blocks = k_ops_shaders[6].lds_blocks;
+        d.local_x = k_ops_shaders[6].lx; d.local_y = 1; d.local_z = 1;
+        d.grid_x = (SUB + 255) / 256; d.grid_y = P * 4; d.grid_z = 1;
+        d.buf_va[0] = stg_gpu;
+        d.buf_va[1] = stg_gpu + 1024 * 1024;
+        d.buf_va[2] = stg_gpu + 2 * 1024 * 1024;
+        d.buf_va[3] = stg_gpu + 4 * 1024 * 1024;
+        d.uniforms[0] = SUB; d.uniforms[1] = conv_off; d.uniforms[2] = vc_off;
+        run_one(&dev, ib_cpu, ib_gpu, &d);
+
+        double max_err = 0.0;
+        for (uint32_t s = 0; s < P * 4; s++) {
+            int32_t pi = PL[s];
+            for (uint32_t c = 0; c < SUB; c++) {
+                float r_vs = (pi >= 0) ? SRC[(uint32_t)pi * SUB + c] : BIAS[c];
+                float r_vc = (pi >= 0) ? (r_vs + SRC[(N_TOT + (uint32_t)pi) * SUB + c]) : BIAS[c];
+                double e0 = fabs((double)DST[s * SUB + c] - (double)r_vs);
+                double e1 = fabs((double)DST[(P * 4 + s) * SUB + c] - (double)r_vc);
+                if (e0 > max_err) max_err = e0;
+                if (e1 > max_err) max_err = e1;
+            }
+        }
+        printf("PASS grd_gather   (P=%u, SUB=%u, padded): max_abs_err=%.2e\n", P, SUB, max_err);
+        assert(max_err < 1e-6);
     }
 
     k_gpu_bo_free(&dev, &gtt_slab);
