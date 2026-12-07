@@ -34,10 +34,10 @@
   },
   "agents": {
     "vision": {
-      "description": "Local visual verification using bare-metal Molmo3-8B on RX 6700 XT",
+      "description": "Local visual verification and pixel pointing using bare-metal Molmo3-8B on RX 6700 XT",
       "mode": "subagent",
       "model": "local-molmo3/molmo3-8b",
-      "system": "You are a precise UI visual verification assistant. Reply in plain text only, without XML tags. Report exact visible text, layout alignment, clipping, colors, and visual defects concisely."
+      "system": "You are a precise UI visual verification assistant. Report exact visible text, layout alignment, clipping, colors, and visual defects concisely. When asked to point to elements, return <points> tags with pixel coordinates."
     }
   }
 }
