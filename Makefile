@@ -7,9 +7,14 @@ BUILD_DIR  := build
 CC         ?= gcc
 CFLAGS     ?= -O3 -march=native -Wall -Wextra -pthread
 
-.PHONY: all clean check test test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e tools dirs
+.PHONY: all clean check test test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e test-server server tools dirs
 
-all: dirs tools
+all: dirs tools server
+
+server: $(BUILD_DIR)/molmo3_server
+
+$(BUILD_DIR)/molmo3_server: src/molmo3_server.asm src/engine.asm src/gpu_dispatch.asm src/tokenizer.asm src/image_prep.asm src/m3k_format.asm src/shaders/matmul.asm src/shaders/ops.asm src/shaders/attn.asm | dirs
+	$(call ky_build_x86,$<,$@)
 
 tools: $(BUILD_DIR)/convert_molmo3 $(BUILD_DIR)/gen_tiny_oracle
 
@@ -30,7 +35,7 @@ dirs:
 define ky_build_x86
 	@mkdir -p $(dir $(2))
 	$(KYOGRE) check --target sysv_x64 --contracts -S $(STD_DIR) $(1)
-	$(KYOGRE) build --target x86 -S $(STD_DIR) $(1) -o $(2)
+	$(KYOGRE) build --target sysv_x64 -S $(STD_DIR) $(1) -o $(2)
 	@chmod +x $(2)
 endef
 
@@ -90,7 +95,10 @@ $(BUILD_DIR)/test_tiny_e2e: tests/test_tiny_e2e.c $(BUILD_DIR)/engine_test_rt.o 
 test-tiny-e2e: test-tiny-gen $(BUILD_DIR)/test_tiny_e2e
 	./$(BUILD_DIR)/test_tiny_e2e
 
-test: check test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e
+test-server: $(BUILD_DIR)/molmo3_server test-tiny-gen
+	python3 tests/test_server.py
+
+test: check test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e test-server
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -74,7 +74,7 @@ contract m3_select_tiling
     inputs    rdi, rsi, rdx
     outputs   rax, rdx
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm7, flags
-    stack_max 32
+    stack_max 48
     stack_net 0
 end
 
@@ -92,7 +92,7 @@ contract m3_preprocess_rgba
     inputs    rdi
     outputs   rax
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm11, flags
-    stack_max 224
+    stack_max 256
     stack_net 0
 end
 

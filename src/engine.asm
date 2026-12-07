@@ -103,7 +103,7 @@ contract m3_engine_init
     inputs    rdi, rsi
     outputs   rax
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm7, flags
-    stack_max 512
+    stack_max 1536
     stack_net 0
 end
 
@@ -122,7 +122,7 @@ contract m3_engine_encode_image
     inputs    rdi, rsi, rdx, rcx, r8, r9
     outputs   rax
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm7, flags
-    stack_max 512
+    stack_max 640
     stack_net 0
 end
 
@@ -131,7 +131,7 @@ contract m3_engine_prefill
     inputs    rdi, rsi, rdx, rcx, r8
     outputs   rax
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm7, flags
-    stack_max 512
+    stack_max 640
     stack_net 0
 end
 
@@ -149,7 +149,7 @@ contract m3_engine_read_vram
     inputs    rdi, rsi, rdx, rcx
     outputs   rax
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, flags
-    stack_max 256
+    stack_max 320
     stack_net 0
 end
 
@@ -174,7 +174,7 @@ contract _eng_dma_upload
     inputs    rdi, rsi, rdx, rcx
     outputs   rax
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, flags
-    stack_max 256
+    stack_max 320
     stack_net 0
 end
 
@@ -182,14 +182,14 @@ contract _eng_fill_desc
     inputs    rdi, esi, rdx
     outputs   none
     clobbers  rax, rcx, rdx, rsi, rdi, r8, flags
-    stack_max 16
+    stack_max 48
     stack_net 0
 end
 
 contract _eng_tensor_va
     inputs    rdi, esi
     outputs   rax, rdx
-    clobbers  rax, rdx, rcx, flags
+    clobbers  rax, rdx, rcx, r8, flags
     stack_max 0
     stack_net 0
 end

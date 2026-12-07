@@ -1,0 +1,43 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "local-molmo3": {
+      "name": "Local Molmo3-8B (Bare-Metal RDNA 2)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8090/v1",
+        "apiKey": "local",
+        "encoding": "none"
+      },
+      "compatibility": {
+        "streamUsage": false,
+        "maxTokensField": "max_tokens",
+        "supportsPromptCacheKey": false,
+        "requireFinishReason": true
+      },
+      "models": {
+        "molmo3-8b": {
+          "modelID": "molmo3-8b",
+          "name": "Molmo3-8B Visual Verifier",
+          "capabilities": {
+            "tools": false,
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 8192,
+            "output": 2048
+          }
+        }
+      }
+    }
+  },
+  "agents": {
+    "vision": {
+      "description": "Local visual verification using bare-metal Molmo3-8B on RX 6700 XT",
+      "mode": "subagent",
+      "model": "local-molmo3/molmo3-8b",
+      "system": "You are a precise UI visual verification assistant. Report exact visible text, layout alignment, clipping, colors, and visual defects concisely."
+    }
+  }
+}

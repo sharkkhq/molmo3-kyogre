@@ -74,7 +74,7 @@ contract tok_encode
     inputs    rdi, rsi, rdx, rcx, r8, r9
     outputs   rax
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, flags
-    stack_max 160
+    stack_max 224
     stack_net 0
 end
 
@@ -464,10 +464,10 @@ _tok_next_chunk:
         cmp dl, 0xC0
         jb .try_b3
     .b2_from1:
-        mov r8, 2
+        mov r8d, 2
         jmp .b2_loop
     .b2_from0:
-        mov r8, 1
+        mov r8d, 1
     .b2_loop:
         cmp r8, rsi
         jae .ret_r8
@@ -498,7 +498,7 @@ _tok_next_chunk:
         jne .b4_chk_first
         cmp rsi, 2
         jb .try_b5
-        mov r8, 1
+        mov r8d, 1
         movzx eax, byte [rdi + 1]
     .b4_chk_first:
         // Must be NOT space, NOT letter, NOT digit
@@ -692,7 +692,7 @@ tok_encode:
         // Clamp chunk_len to 1024 to stay safely inside scratch_4k
         cmp rbx, 1024
         jbe .len_ok
-        mov rbx, 1024
+        mov ebx, 1024
     .len_ok:
         mov rdi, [rsp + frame.tok]
         lea rsi, [r12 + r15]
