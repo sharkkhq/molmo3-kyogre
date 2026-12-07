@@ -31,6 +31,7 @@ import "molmo3/m3k_format.asm" as m3k
 import "molmo3/gpu_dispatch.asm" as gdisp
 import "molmo3/tokenizer.asm" as tok
 import "molmo3/image_prep.asm" as imgp
+import "molmo3/jpeg.asm" as jpg
 import "molmo3/engine.asm" as eng
 
 REQ_BUF_CAP     = 33554432          // 32 MiB HTTP request buffer (large base64 screenshots)
@@ -445,7 +446,7 @@ append_text_tokens:
 // handle_chat_completions(rdi=client_fd, rsi=body_ptr, rdx=body_len)
 // ============================================================================
 handle_chat_completions:
-    frame save rbx, r12, r13, r14, r15, locals(doc: json.JsonDoc, fd: i64, stream: u32, max_toks: u32, n_img_toks: u32, has_sys: u32, sys_len: u64, prev_role: u32, msg_idx: i32, part_idx: i32, png_info: png.PngInfo, png_scr: png.PngScratch, prep: imgp.M3PrepParams, lay: imgp.M3ImageLayout, utf8_len: u64, gen_cnt: u32, finish_len: u32, cur_tok: i64, total_out: u64, jw: json.JsonWriter), align 16
+    frame save rbx, r12, r13, r14, r15, locals(doc: json.JsonDoc, fd: i64, stream: u32, max_toks: u32, n_img_toks: u32, has_sys: u32, sys_len: u64, prev_role: u32, msg_idx: i32, part_idx: i32, png_info: png.PngInfo, png_scr: png.PngScratch, jpg_info: jpg.JpgInfo, img_w: u32, img_h: u32, prep: imgp.M3PrepParams, lay: imgp.M3ImageLayout, utf8_len: u64, gen_cnt: u32, finish_len: u32, cur_tok: i64, total_out: u64, jw: json.JsonWriter), align 16
         mov [rsp + frame.fd], rdi
         mov dword [rsp + frame.stream], 0
         mov dword [rsp + frame.max_toks], 512
@@ -713,11 +714,30 @@ handle_chat_completions:
         jz .err_bad_img
         // rax = decoded raw image byte length in g_raw_img
 
-        // Check PNG magic (89 50 4E 47)
+        // Dispatch by magic bytes: PNG (89 50 4E 47) or Baseline JPEG (FF D8)
         mov r8, [rel g_raw_img]
         cmp dword [r8], 0x474E5089
+        je .dec_png
+        cmp word [r8], 0xD8FF
         jne .err_unsupported_img
 
+        // Decode Baseline JPEG -> g_rgba_buf (uses g_png_scr as JpgCtx scratch!)
+        mov rdi, r8
+        mov rsi, rax
+        mov rdx, [rel g_rgba_buf]
+        mov ecx, RGBA_BUF_CAP
+        lea r8, [rsp + frame.jpg_info]
+        mov r9, [rel g_png_scr]
+        call jpg.jpg_decode
+        test rax, rax
+        jz .err_bad_img
+        mov eax, [rsp + frame.jpg_info + jpg.JpgInfo.width]
+        mov [rsp + frame.img_w], eax
+        mov eax, [rsp + frame.jpg_info + jpg.JpgInfo.height]
+        mov [rsp + frame.img_h], eax
+        jmp .img_decoded
+
+    .dec_png:
         // Decode PNG via std/gfx/png.asm -> g_rgba_buf
         mov r9, [rel g_png_scr]
         mov [rsp + frame.png_scr + png.PngScratch.buf], r9
@@ -731,13 +751,18 @@ handle_chat_completions:
         call png.png_decode
         test rax, rax
         jz .err_bad_img
+        mov eax, [rsp + frame.png_info + png.PngInfo.width]
+        mov [rsp + frame.img_w], eax
+        mov eax, [rsp + frame.png_info + png.PngInfo.height]
+        mov [rsp + frame.img_h], eax
 
+    .img_decoded:
         // Preprocess RGBA -> Molmo3 crops, normalized pixels, pooling, pos_ids
         mov rax, [rel g_rgba_buf]
         mov [rsp + frame.prep + imgp.M3PrepParams.rgba], rax
-        mov eax, [rsp + frame.png_info + png.PngInfo.width]
+        mov eax, [rsp + frame.img_w]
         mov [rsp + frame.prep + imgp.M3PrepParams.width], eax
-        mov eax, [rsp + frame.png_info + png.PngInfo.height]
+        mov eax, [rsp + frame.img_h]
         mov [rsp + frame.prep + imgp.M3PrepParams.height], eax
         mov dword [rsp + frame.prep + imgp.M3PrepParams.max_crops], 8
         mov rax, [rel g_prep_pixels]
@@ -1403,6 +1428,7 @@ emit amdgpu.text
 emit gdisp.text
 emit tok.text
 emit imgp.text
+emit jpg.text
 emit eng.text
 
 align 256
@@ -1410,6 +1436,7 @@ emit codec.rodata
 emit deflate.rodata
 emit png.rodata
 emit imgp.rodata
+emit jpg.rodata
 emit eng.rodata
 
 // ============================================================================
@@ -1466,7 +1493,7 @@ str_err_json:    byte "{\"error\":{\"message\":\"invalid request JSON\"}}"
 str_err_json_end:
 str_err_img:     byte "{\"error\":{\"message\":\"invalid base64 image payload\"}}"
 str_err_img_end:
-str_err_fmt:     byte "{\"error\":{\"message\":\"unsupported image format (PNG required)\"}}"
+str_err_fmt:     byte "{\"error\":{\"message\":\"unsupported image format (PNG or baseline JPEG required)\"}}"
 str_err_fmt_end:
 str_err_gpu:     byte "{\"error\":{\"message\":\"GPU inference failed\"}}"
 str_err_gpu_end:

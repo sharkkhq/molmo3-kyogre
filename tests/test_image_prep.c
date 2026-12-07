@@ -61,6 +61,31 @@ static void ref_select_tiling(int h, int w, int max_crops, uint32_t *out_ti, uin
     *out_tj = (uint32_t)tj_list[best];
 }
 
+typedef struct { uint32_t width, height, ncomp, _pad; } JpgInfo;
+extern int64_t k_jpg_decode(const uint8_t *src, uint64_t len, uint8_t *dst_rgba, uint64_t cap,
+                            JpgInfo *info, void *ctx_5824);
+
+static void test_jpeg_file(const char *path, int exp_r, int exp_g, int exp_b) {
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *buf = malloc((size_t)sz);
+    assert(fread(buf, 1, (size_t)sz, f) == (size_t)sz);
+    fclose(f);
+    uint8_t *rgba = calloc(64 * 64 * 4, 1);
+    uint8_t *ctx = calloc(8192, 1);
+    JpgInfo info = {0};
+    assert(k_jpg_decode(buf, (uint64_t)sz, rgba, 64 * 64 * 4, &info, ctx) == 1);
+    assert(info.width == 32 && info.height == 32);
+    uint8_t *p = rgba + (16 * 32 + 16) * 4;
+    printf("PASS JPEG %s (%ux%u, c=%u): px=(%u,%u,%u) expect~(%d,%d,%d)\n",
+           path, info.width, info.height, info.ncomp, p[0], p[1], p[2], exp_r, exp_g, exp_b);
+    assert(abs((int)p[0] - exp_r) <= 4 && abs((int)p[1] - exp_g) <= 4 && abs((int)p[2] - exp_b) <= 4 && p[3] == 255);
+    free(buf); free(rgba); free(ctx);
+}
+
 int main(void) {
     // 1. Verify select_tiling across 8 diverse aspect ratios
     const int cases[][2] = {
@@ -137,6 +162,13 @@ int main(void) {
     assert(toks[199 + lay.grid_w] == 151939 && toks[ntoks - 1] == 151937);
 
     free(rgba); free(pixels); free(pooling); free(pos_ids); free(scratch);
+    if (system("magick -size 32x32 xc:'rgb(220,40,60)' -sampling-factor 4:2:0 -quality 95 build/t_420.jpg && "
+               "magick -size 32x32 xc:'rgb(30,180,240)' -sampling-factor 4:4:4 -quality 95 build/t_444.jpg && "
+               "magick -size 32x32 xc:'gray(140)' -colorspace Gray -quality 95 build/t_gray.jpg") == 0) {
+        test_jpeg_file("build/t_420.jpg", 220, 40, 60);
+        test_jpeg_file("build/t_444.jpg", 30, 180, 240);
+        test_jpeg_file("build/t_gray.jpg", 140, 140, 140);
+    }
     printf("IMAGE_PREP_PASS\n");
     return 0;
 }
