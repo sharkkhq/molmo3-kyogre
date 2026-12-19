@@ -8,13 +8,13 @@ SAPPHIRE_OPT ?= max
 CC         ?= gcc
 CFLAGS     ?= -O3 -march=native -Wall -Wextra -pthread
 
-.PHONY: all clean check fmt test test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e test-server server tools dirs
+.PHONY: all clean check fmt test test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e test-server test-mcp server tools dirs
 
 all: dirs tools server
 
 server: $(BUILD_DIR)/molmo3_server
 
-$(BUILD_DIR)/molmo3_server: src/molmo3_server.asm src/engine.asm src/gpu_dispatch.asm src/tokenizer.asm src/image_prep.asm src/image_decode.asm src/m3k_format.asm src/shaders/matmul.asm src/shaders/ops.asm src/shaders/attn.asm sapphire.toml | dirs
+$(BUILD_DIR)/molmo3_server: src/molmo3_server.asm src/mcp.asm src/engine.asm src/gpu_dispatch.asm src/tokenizer.asm src/image_prep.asm src/image_decode.asm src/m3k_format.asm src/shaders/matmul.asm src/shaders/ops.asm src/shaders/attn.asm sapphire.toml | dirs
 	$(call sp_build_x86,$<,$@,-g $(BUILD_DIR)/molmo3_server.defogger)
 
 tools: $(BUILD_DIR)/convert_molmo3 $(BUILD_DIR)/gen_tiny_oracle
@@ -36,8 +36,8 @@ dirs:
 define sp_build_x86
 	@mkdir -p $(dir $(2))
 	$(SAPPHIRE) check --target sysv_x64 --contracts -S $(STD_DIR) $(1)
-	$(SAPPHIRE) build --target sysv_x64 --opt $(SAPPHIRE_OPT) --prune -S $(STD_DIR) $(3) $(1) -o $(2)
-	@chmod +x $(2)
+	$(SAPPHIRE) build --target sysv_x64 --opt $(SAPPHIRE_OPT) --prune -S $(STD_DIR) $(3) $(1) -o $(2).tmp
+	@chmod +x $(2).tmp && mv -f $(2).tmp $(2)
 endef
 
 $(BUILD_DIR)/test_gpu_gate: tests/test_gpu_gate.asm src/gpu_dispatch.asm | dirs
@@ -68,7 +68,7 @@ check: dirs
 	@$(SAPPHIRE) version
 
 fmt:
-	$(SAPPHIRE) advise --target sysv_x64 --fmt --fix --all-files -S $(STD_DIR) src/molmo3_server.asm
+	$(SAPPHIRE) advise --target sysv_x64 --fmt --fix --all-files -S $(STD_DIR) src/molmo3_server.asm src/mcp.asm
 
 $(BUILD_DIR)/tok_test_rt.o: tests/tok_test_rt.asm src/tokenizer.asm src/m3k_format.asm | dirs
 	$(SAPPHIRE) check --target sysv_x64 --emit obj --contracts -S $(STD_DIR) $<
@@ -103,7 +103,10 @@ test-tiny-e2e: test-tiny-gen $(BUILD_DIR)/test_tiny_e2e
 test-server: $(BUILD_DIR)/molmo3_server test-tiny-gen
 	python3 tests/test_server.py
 
-test: check test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e test-server
+test-mcp: $(BUILD_DIR)/molmo3_server test-tiny-gen
+	python3 tests/test_mcp.py
+
+test: check test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e test-server test-mcp
 
 clean:
 	rm -rf $(BUILD_DIR)

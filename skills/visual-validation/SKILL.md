@@ -1,0 +1,70 @@
+---
+name: visual-validation
+description: Local visual verification, UI inspection, OCR, layout defect checks, and exact pixel pointing using this machine's bare-metal Molmo3-8B server on RX 6700 XT. Use whenever you need to visually inspect a screenshot, verify rendered UI/CSS/Qt/GTK/web output, check text legibility or layout clipping, locate exact (x, y) pixel coordinates of a UI element to click (especially with the `offscreen` headless GUI sandbox), or run offline local vision checks without cloud vision APIs.
+---
+
+# Visual Validation (Molmo3-8B MCP)
+
+Prefer the `molmo3` MCP server (configured in `opencode.jsonc`). It exposes Molmo3-8B directly on the discrete RX 6700 XT with **lazy VRAM**: 0 B VRAM when idle, ~0.9 s load on the first call, automatic unload after 5 min idle. There is no cloud dependency.
+
+## Primary: OpenCode Code Mode MCP
+
+Call tools directly from Code Mode:
+
+```js
+// Exact UI coordinates ({width, height, points: [{id, x, y, label}], count, text, ttft_ms, decode_ms})
+const pts = await tools.molmo3.point({ image: "/tmp/opencode/shot.png", target: "Save Changes button" })
+
+// Visual QA / layout / clipping / color check
+const qa = await tools.molmo3.inspect({ image: "/tmp/opencode/shot.png", prompt: "Read all text and flag clipping" })
+
+// Verbatim text extraction
+const text = await tools.molmo3.ocr({ image: "/tmp/opencode/shot.png" })
+
+// Text-only or image question
+const ans = await tools.molmo3.ask({ prompt: "What is the status?", image: "/tmp/opencode/shot.png" })
+
+// Engine state; unload releases VRAM immediately
+const st = await tools.molmo3.status({})
+await tools.molmo3.unload({})
+```
+
+Inputs:
+- `image`: direct local file path, `file://` URI, or `data:` URI. No base64 boilerplate needed for local files.
+- Native 9-format decoding: PNG, JPEG (baseline + progressive), WebP, BMP, GIF, QOI, TIFF, PNM, TGA. Zero ImageMagick.
+- Optional `max_tokens` on `inspect`, `ocr`, `point`, `ask`; `prompt`/`target` as required per tool.
+
+## Headless GUI Loop: `point` + `offscreen.click`
+
+For interactive UI testing, combine Molmo3 pointing with the offscreen sandbox:
+
+1. Launch/screenshot the app with `offscreen` tools.
+2. `const { points: [pt] } = await tools.molmo3.point({ image: shotPath, target: "button label" })`.
+3. `await tools.offscreen.click({ x: pt.x, y: pt.y })`.
+4. Re-screenshot and verify the result with `tools.molmo3.inspect` or `tools.molmo3.ocr`.
+
+Point returns original-image pixel coordinates, so pass `pt.x`/`pt.y` straight to `offscreen.click`.
+
+## Direct CLI & HTTP Fallbacks
+
+One-shot CLI (no server running):
+
+```bash
+./build/molmo3_server --point screenshot.png "Save Changes button" models/molmo3-8b.m3k models/molmo3-8b.m3t
+./build/molmo3_server --ask screenshot.png "Describe this UI" models/molmo3-8b.m3k models/molmo3-8b.m3t
+```
+
+HTTP server:
+
+```bash
+./build/molmo3_server --lazy models/molmo3-8b.m3k models/molmo3-8b.m3t 8090
+```
+
+- `POST /v1/point` — `{ "image": "<path|file://|data:>", "target": "...", "max_tokens": ... }`
+- `POST /v1/inspect` — `{ "image": "...", "prompt": "..." }`
+- `POST /v1/chat/completions` — OpenAI-compatible (streaming SSE & non-streaming)
+- `POST /v1/unload` — release VRAM
+- `POST /mcp` — Streamable HTTP MCP (JSON-RPC 2.0)
+- `GET /health` — lazy load state, GPU info
+
+Use `tools.molmo3.point` + `offscreen.click` by default for GUI verification; `inspect`/`ocr` for visual QA; `unload` when finishing a long batch.

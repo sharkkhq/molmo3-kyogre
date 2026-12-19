@@ -32,6 +32,20 @@
       }
     }
   },
+  "mcp": {
+    "servers": {
+      "molmo3": {
+        "type": "local",
+        "protocol": "legacy",
+        "command": ["./build/molmo3_server", "--mcp", "models/molmo3-8b.m3k", "models/molmo3-8b.m3t"],
+        "timeout": {
+          "startup": 10000,
+          "catalog": 10000,
+          "execution": 180000
+        }
+      }
+    }
+  },
   "agents": {
     "vision": {
       "description": "Local visual verification and pixel pointing using bare-metal Molmo3-8B on RX 6700 XT",
