@@ -33,13 +33,16 @@ export k_ops_shaders, object
 export k_attn_shaders, object
 
 region text, alloc, exec, align=16
-k_gpu_open:        jmp amdgpu.amdgpu_open_auto
-k_gpu_close:       jmp amdgpu.amdgpu_close
-k_gpu_bo_alloc:    jmp amdgpu.amdgpu_bo_alloc
-k_gpu_bo_free:     jmp amdgpu.amdgpu_bo_free
-k_gpu_query_ts:    jmp amdgpu.amdgpu_query_timestamp
-k_pm4_init:        jmp apm4.amd_pm4_init
-k_pm4_len_bytes:   jmp apm4.amd_pm4_len_bytes
+k_gpu_open:
+    xor esi, esi
+    mov edx, gdisp.GPU_MIN_DISCRETE_VRAM
+    jmp gdisp.gpu_open_discrete
+k_gpu_close:       jmp amdgpu.close
+k_gpu_bo_alloc:    jmp amdgpu.bo_alloc
+k_gpu_bo_free:     jmp amdgpu.bo_free
+k_gpu_query_ts:    jmp amdgpu.query_timestamp
+k_pm4_init:        jmp apm4.init
+k_pm4_len_bytes:   jmp apm4.len_bytes
 k_gpu_ib_begin:    jmp gdisp.gpu_ib_begin
 k_gpu_ib_end:      jmp gdisp.gpu_ib_end
 k_gpu_barrier_l1:  jmp gdisp.gpu_emit_barrier_l1

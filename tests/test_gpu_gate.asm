@@ -9,11 +9,9 @@
 bits 64
 org 0x400000
 
-import "std/abi/elf64.asm" as elf
+import "std/elf64_exe.asm" as elf_exe
 import "std/abi/linux.asm" as sys
-import "std/abi/drm.asm" as drm
 import "std/mem.asm" as mem
-import "std/fmt.asm" as fmt
 import "std/os/linux.asm" as linux
 import "std/gpu/types.asm" as gt
 import "std/gpu/mem.asm" as gmem
@@ -67,20 +65,7 @@ shader compute pass2_xor, local=(256, 1, 1)
 end
 
 ehdr:
-    byte elf.ELF_MAG0, elf.ELF_MAG1, elf.ELF_MAG2, elf.ELF_MAG3
-    byte elf.ELFCLASS64, elf.ELFDATA2LSB, elf.EV_CURRENT, elf.ELFOSABI_NONE
-    fill 8, 0
-    word elf.ET_EXEC, elf.EM_X86_64
-    dword elf.EV_CURRENT
-    qword _start, phdr - ehdr, 0
-    dword 0
-    word elf.Elf64Ehdr.SIZE, elf.Elf64Phdr.SIZE, 1, 0, 0, 0
-assert $ - ehdr == elf.Elf64Ehdr.SIZE
-
-phdr:
-    dword elf.PT_LOAD, elf.PF_R | elf.PF_W | elf.PF_X
-    qword 0, ehdr, ehdr, file_end - ehdr, file_end - ehdr, 0x1000
-assert $ - phdr == elf.Elf64Phdr.SIZE
+    emit elf_exe.wx(entry=_start, text_end=text_end, mem_end=bss_end)
 
 contract print_str
     inputs    rdi, rsi
@@ -107,18 +92,35 @@ print_str:
     ret
 
 _start:
-    // 1. Open discrete AMDGPU (RX 6700 XT)
+    // 0. Negative test: impossible 1 TiB VRAM floor must reject all GPUs and leave fd == -1
     lea rdi, [rel g_dev]
-    call amdgpu.amdgpu_open_auto
+    xor esi, esi
+    mov rdx, 1099511627776          // 1 TiB
+    call gdisp.gpu_open_discrete
+    cmp rax, gt.GPU_ERR_NO_DEVICE
+    jne .fail_open
+    cmp qword [rel g_dev + amdgpu.AmdgpuDevice.fd], -1
+    jne .fail_open
+
+    // 1. Open discrete AMDGPU (RX 6700 XT, >= 1 GiB VRAM; never 512 MiB iGPU)
+    lea rdi, [rel g_dev]
+    xor esi, esi
+    mov edx, gdisp.GPU_MIN_DISCRETE_VRAM
+    call gdisp.gpu_open_discrete
     test rax, rax
     jnz .fail_open
+    mov rax, [rel g_dev + amdgpu.AmdgpuDevice.vram_bytes]
+    cmp rax, gdisp.GPU_MIN_DISCRETE_VRAM
+    jb .fail_open
+    cmp dword [rel g_dev + amdgpu.AmdgpuDevice.cu_count], 8
+    jb .fail_open
 
     // 2. Allocate GTT host-visible staging/IB/shader slab (512 KiB)
     lea rdi, [rel g_dev]
     mov esi, 524288
     mov edx, gt.GPU_MEM_HOST_VISIBLE | gt.GPU_MEM_HOST_COHERENT | gt.GPU_MEM_STORAGE_BUF | gt.GPU_MEM_SHADER_CODE
     lea rcx, [rel g_gtt_slab]
-    call amdgpu.amdgpu_bo_alloc
+    call amdgpu.bo_alloc
     test rax, rax
     jnz .fail_alloc
 
@@ -127,7 +129,7 @@ _start:
     mov esi, 262144
     mov edx, gt.GPU_MEM_DEVICE_LOCAL | gt.GPU_MEM_STORAGE_BUF
     lea rcx, [rel g_vram_slab]
-    call amdgpu.amdgpu_bo_alloc
+    call amdgpu.bo_alloc
     test rax, rax
     jnz .fail_alloc
     // Verify it truly has NO CPU mapping (pure VRAM!)
@@ -137,7 +139,7 @@ _start:
     // 4. Sub-allocate IB, shaders, and staging buffers from GTT slab
     lea rdi, [rel g_gtt_arena]
     lea rsi, [rel g_gtt_slab]
-    call gmem.gpu_arena_init
+    call gmem.arena_init
     test rax, rax
     jnz .fail_alloc
 
@@ -146,7 +148,7 @@ _start:
     mov edx, 256
     mov ecx, gt.GPU_MEM_CMD_BUFFER
     lea r8, [rel g_ib_buf]
-    call gmem.gpu_arena_alloc
+    call gmem.arena_alloc
     test rax, rax
     jnz .fail_alloc
 
@@ -155,7 +157,7 @@ _start:
     mov edx, 256
     mov ecx, gt.GPU_MEM_SHADER_CODE
     lea r8, [rel g_sh1_buf]
-    call gmem.gpu_arena_alloc
+    call gmem.arena_alloc
     test rax, rax
     jnz .fail_alloc
 
@@ -164,7 +166,7 @@ _start:
     mov edx, 256
     mov ecx, gt.GPU_MEM_SHADER_CODE
     lea r8, [rel g_sh2_buf]
-    call gmem.gpu_arena_alloc
+    call gmem.arena_alloc
     test rax, rax
     jnz .fail_alloc
 
@@ -173,7 +175,7 @@ _start:
     mov edx, 256
     mov ecx, gt.GPU_MEM_STORAGE_BUF
     lea r8, [rel g_stage_in]
-    call gmem.gpu_arena_alloc
+    call gmem.arena_alloc
     test rax, rax
     jnz .fail_alloc
 
@@ -182,7 +184,7 @@ _start:
     mov edx, 256
     mov ecx, gt.GPU_MEM_STORAGE_BUF
     lea r8, [rel g_stage_out]
-    call gmem.gpu_arena_alloc
+    call gmem.arena_alloc
     test rax, rax
     jnz .fail_alloc
 
@@ -191,7 +193,7 @@ _start:
     xor esi, esi
     lea rdx, [rel sh_pass1]
     mov ecx, sh_pass1.SIZE
-    call gmem.gpu_buf_upload
+    call gmem.buf_upload
     test rax, rax
     jnz .fail_alloc
 
@@ -199,7 +201,7 @@ _start:
     xor esi, esi
     lea rdx, [rel sh_pass2]
     mov ecx, sh_pass2.SIZE
-    call gmem.gpu_buf_upload
+    call gmem.buf_upload
     test rax, rax
     jnz .fail_alloc
 
@@ -227,7 +229,7 @@ _start:
     lea rdi, [rel g_pm4]
     mov rsi, [rel g_ib_buf + gt.GpuBuffer.cpu_va]
     mov edx, 2048
-    call apm4.amd_pm4_init
+    call apm4.init
     test rax, rax
     jz .fail_pm4
 
@@ -308,7 +310,7 @@ _start:
 
     // 6. Submit & wait
     lea rdi, [rel g_pm4]
-    call apm4.amd_pm4_len_bytes
+    call apm4.len_bytes
     mov edx, eax
     lea rdi, [rel g_dev]
     mov rsi, [rel g_ib_buf + gt.GpuBuffer.gpu_va]
@@ -338,12 +340,12 @@ _start:
     call print_str
     lea rdi, [rel g_dev]
     lea rsi, [rel g_vram_slab]
-    call amdgpu.amdgpu_bo_free
+    call amdgpu.bo_free
     lea rdi, [rel g_dev]
     lea rsi, [rel g_gtt_slab]
-    call amdgpu.amdgpu_bo_free
+    call amdgpu.bo_free
     lea rdi, [rel g_dev]
-    call amdgpu.amdgpu_close
+    call amdgpu.close
     xor edi, edi
     call linux.exit
 
@@ -372,7 +374,6 @@ _start:
     call linux.exit
 
 emit mem.text
-emit fmt.text
 emit linux.text
 emit gmem.text
 emit apm4.text
@@ -396,17 +397,20 @@ msg_fail:
     byte "GPU_GATE_FAIL\n"
 msg_fail_end:
 
-align 16
-g_dev:       fill amdgpu.AmdgpuDevice.SIZE, 0
-g_gtt_slab:  fill gt.GpuSlab.SIZE, 0
-g_vram_slab: fill gt.GpuSlab.SIZE, 0
-g_gtt_arena: fill gt.GpuArena.SIZE, 0
-g_ib_buf:    fill gt.GpuBuffer.SIZE, 0
-g_sh1_buf:   fill gt.GpuBuffer.SIZE, 0
-g_sh2_buf:   fill gt.GpuBuffer.SIZE, 0
-g_stage_in:  fill gt.GpuBuffer.SIZE, 0
-g_stage_out: fill gt.GpuBuffer.SIZE, 0
-g_pm4:       fill apm4.AmdPm4Stream.SIZE, 0
-g_desc:      fill acs.AmdCsDispatchDesc.SIZE, 0
+align 0x1000
+text_end:
 
-file_end:
+region bss, address=text_end
+    g_dev:       reserve amdgpu.AmdgpuDevice, align=16
+    g_gtt_slab:  reserve gt.GpuSlab, align=16
+    g_vram_slab: reserve gt.GpuSlab, align=16
+    g_gtt_arena: reserve gt.GpuArena, align=16
+    g_ib_buf:    reserve gt.GpuBuffer, align=16
+    g_sh1_buf:   reserve gt.GpuBuffer, align=16
+    g_sh2_buf:   reserve gt.GpuBuffer, align=16
+    g_stage_in:  reserve gt.GpuBuffer, align=16
+    g_stage_out: reserve gt.GpuBuffer, align=16
+    g_pm4:       reserve apm4.AmdPm4Stream, align=16
+    g_desc:      reserve acs.AmdCsDispatchDesc, align=16
+    bss_end:
+end

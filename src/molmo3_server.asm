@@ -9,9 +9,8 @@
 bits 64
 org 0x400000
 
-import "std/abi/elf64.asm" as elf
+import "std/elf64_exe.asm" as elf_exe
 import "std/abi/linux.asm" as sys
-import "std/abi/drm.asm" as drm
 import "std/mem.asm" as mem
 import "std/fmt.asm" as fmt
 import "std/parse.asm" as prs
@@ -20,7 +19,6 @@ import "std/enc/codec.asm" as codec
 import "std/compress/deflate.asm" as deflate
 import "std/gfx/png.asm" as png
 import "std/net/http.asm" as http
-import "std/net/dns.asm" as dns
 import "std/os/linux.asm" as linux
 import "std/os/net_linux.asm" as net
 import "std/gpu/types.asm" as gt
@@ -46,20 +44,7 @@ MAX_PROMPT_TOKS = 16384
 MAX_GEN_CAP     = 2048
 
 ehdr:
-    byte elf.ELF_MAG0, elf.ELF_MAG1, elf.ELF_MAG2, elf.ELF_MAG3
-    byte elf.ELFCLASS64, elf.ELFDATA2LSB, elf.EV_CURRENT, elf.ELFOSABI_NONE
-    fill 8, 0
-    word elf.ET_EXEC, elf.EM_X86_64
-    dword elf.EV_CURRENT
-    qword _start, phdr - ehdr, 0
-    dword 0
-    word elf.Elf64Ehdr.SIZE, elf.Elf64Phdr.SIZE, 1, 0, 0, 0
-assert $ - ehdr == elf.Elf64Ehdr.SIZE
-
-phdr:
-    dword elf.PT_LOAD, elf.PF_R | elf.PF_W | elf.PF_X
-    qword 0, ehdr, ehdr, file_end - ehdr, bss_end - ehdr, 0x1000
-assert $ - phdr == elf.Elf64Phdr.SIZE
+    emit elf_exe.wx(entry=_start, text_end=file_end, mem_end=bss_end)
 
 // ============================================================================
 // Contracts
@@ -93,7 +78,7 @@ contract send_http_json
     inputs    rdi, esi, rdx, rcx
     outputs   none
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, flags
-    stack_max 224
+    stack_max 288
     stack_net 0
 end
 
@@ -142,7 +127,7 @@ contract format_point_xy
     inputs    rdi, rsi, rdx, rcx, r8
     outputs   rax
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm3, flags
-    stack_max 96
+    stack_max 128
     stack_net 0
 end
 
@@ -217,13 +202,13 @@ send_http_json:
         lea rcx, [rel str_ctype_json]
         mov r8, r13
         mov r9, r14
-        call http.http_build_response
+        call http.build_response
         test rax, rax
         js .done
         mov rdi, rbx
         mov rsi, [rel g_resp_buf]
         mov rdx, rax
-        call net.net_send_all
+        call net.send_all
     .done:
     end
     ret
@@ -287,28 +272,28 @@ send_sse_delta:
         lea rdi, [rsp + frame.jw]
         mov rsi, [rel g_resp_buf]
         mov edx, 65536
-        call json.json_w_init
+        call json.writer_init
 
         lea rdi, [rsp + frame.jw]
         lea rsi, [rel str_sse_pre]
         mov edx, str_sse_pre_end - str_sse_pre
-        call json.json_w_raw
+        call json.writer_raw
 
         test r12, r12
         jz .no_content
         lea rdi, [rsp + frame.jw]
         lea rsi, [rel str_sse_ckey]
         mov edx, str_sse_ckey_end - str_sse_ckey
-        call json.json_w_raw
+        call json.writer_raw
         lea rdi, [rsp + frame.jw]
         mov rsi, r12
         mov rdx, r13
-        call json.json_w_string
+        call json.writer_string
     .no_content:
         lea rdi, [rsp + frame.jw]
         lea rsi, [rel str_sse_mid]
         mov edx, str_sse_mid_end - str_sse_mid
-        call json.json_w_raw
+        call json.writer_raw
 
         test r14, r14
         jz .fr_null
@@ -317,23 +302,23 @@ send_sse_delta:
         mov rdx, rax
         lea rdi, [rsp + frame.jw]
         mov rsi, r14
-        call json.json_w_string
+        call json.writer_string
         jmp .fr_end
     .fr_null:
         lea rdi, [rsp + frame.jw]
         lea rsi, [rel str_null]
         mov edx, 4
-        call json.json_w_raw
+        call json.writer_raw
     .fr_end:
         lea rdi, [rsp + frame.jw]
         lea rsi, [rel str_sse_suf]
         mov edx, str_sse_suf_end - str_sse_suf
-        call json.json_w_raw
+        call json.writer_raw
 
         mov rdi, rbx
         mov rsi, [rel g_resp_buf]
         mov rdx, [rsp + frame.jw + json.JsonWriter.len]
-        call net.net_send_all
+        call net.send_all
     end
     ret
 
@@ -522,7 +507,7 @@ handle_chat_completions:
         mov rdx, [rel g_json_toks]
         mov ecx, JSON_TOKS_CAP
         lea r8, [rsp + frame.doc]
-        call json.json_parse
+        call json.parse
         test rax, rax
         jz .err_bad_json
 
@@ -530,12 +515,12 @@ handle_chat_completions:
         lea rdi, [rsp + frame.doc]
         xor esi, esi
         lea rdx, [rel str_k_stream]
-        call json.json_obj_get
+        call json.object_get
         test rax, rax
         js .chk_max_toks
         lea rdi, [rsp + frame.doc]
         mov esi, eax
-        call json.json_as_bool
+        call json.as_bool
         test rax, rax
         jz .chk_max_toks
         mov [rsp + frame.stream], edx
@@ -545,19 +530,19 @@ handle_chat_completions:
         lea rdi, [rsp + frame.doc]
         xor esi, esi
         lea rdx, [rel str_k_max_tokens]
-        call json.json_obj_get
+        call json.object_get
         test rax, rax
         jns .got_mt
         lea rdi, [rsp + frame.doc]
         xor esi, esi
         lea rdx, [rel str_k_max_comp]
-        call json.json_obj_get
+        call json.object_get
         test rax, rax
         js .get_msgs
     .got_mt:
         lea rdi, [rsp + frame.doc]
         mov esi, eax
-        call json.json_as_u32
+        call json.as_u32
         test rax, rax
         jz .get_msgs
         test edx, edx
@@ -572,12 +557,12 @@ handle_chat_completions:
         lea rdi, [rsp + frame.doc]
         xor esi, esi
         lea rdx, [rel str_k_messages]
-        call json.json_obj_get
+        call json.object_get
         test rax, rax
         js .err_bad_json
         lea rdi, [rsp + frame.doc]
         mov esi, eax
-        call json.json_first_child
+        call json.first_child
         mov [rsp + frame.msg_idx], eax
 
         // 2. Walk messages array: fold system -> first user, merge consecutive same-role, images first!
@@ -590,7 +575,7 @@ handle_chat_completions:
         lea rdi, [rsp + frame.doc]
         mov esi, r12d
         lea rdx, [rel str_k_role]
-        call json.json_obj_get
+        call json.object_get
         test rax, rax
         js .msg_next
         mov r13d, eax                   // role tok idx
@@ -600,25 +585,25 @@ handle_chat_completions:
         lea rdi, [rsp + frame.doc]
         mov esi, r13d
         lea rdx, [rel str_r_user]
-        call json.json_tok_str_eq
+        call json.token_equals
         test rax, rax
         jnz .role_user
         lea rdi, [rsp + frame.doc]
         mov esi, r13d
         lea rdx, [rel str_r_assistant]
-        call json.json_tok_str_eq
+        call json.token_equals
         test rax, rax
         jnz .role_asst
         lea rdi, [rsp + frame.doc]
         mov esi, r13d
         lea rdx, [rel str_r_system]
-        call json.json_tok_str_eq
+        call json.token_equals
         test rax, rax
         jnz .role_sys
         lea rdi, [rsp + frame.doc]
         mov esi, r13d
         lea rdx, [rel str_r_developer]
-        call json.json_tok_str_eq
+        call json.token_equals
         test rax, rax
         jz .msg_next
     .role_sys:
@@ -635,7 +620,7 @@ handle_chat_completions:
         lea rdi, [rsp + frame.doc]
         mov esi, r12d
         lea rdx, [rel str_k_content]
-        call json.json_obj_get
+        call json.object_get
         test rax, rax
         js .msg_next
         mov r15d, eax                   // content tok idx
@@ -654,7 +639,7 @@ handle_chat_completions:
         mov ecx, 65536
         sub rcx, [rsp + frame.sys_len]
         jbe .msg_next
-        call json.json_unescape_str
+        call json.unescape
         test rax, rax
         js .msg_next
         add [rsp + frame.sys_len], rax
@@ -705,7 +690,7 @@ handle_chat_completions:
         // Pass A: find image_url parts -> decode base64 PNG -> preprocess -> GPU encode -> emit image tokens
         lea rdi, [rsp + frame.doc]
         mov esi, r15d
-        call json.json_first_child
+        call json.first_child
         mov [rsp + frame.part_idx], eax
     .pa_lp:
         mov ebx, [rsp + frame.part_idx]
@@ -714,13 +699,13 @@ handle_chat_completions:
         lea rdi, [rsp + frame.doc]
         mov esi, ebx
         lea rdx, [rel str_k_type]
-        call json.json_obj_get
+        call json.object_get
         test rax, rax
         js .pa_nx
         lea rdi, [rsp + frame.doc]
         mov esi, eax
         lea rdx, [rel str_t_imgurl]
-        call json.json_tok_str_eq
+        call json.token_equals
         test rax, rax
         jz .pa_nx
 
@@ -728,20 +713,20 @@ handle_chat_completions:
         lea rdi, [rsp + frame.doc]
         mov esi, ebx
         lea rdx, [rel str_t_imgurl]
-        call json.json_obj_get
+        call json.object_get
         test rax, rax
         js .pa_nx
         lea rdi, [rsp + frame.doc]
         mov esi, eax
         lea rdx, [rel str_k_url]
-        call json.json_obj_get
+        call json.object_get
         test rax, rax
         js .pa_nx
         lea rdi, [rsp + frame.doc]
         mov esi, eax
         mov rdx, [rel g_str_scr]
         mov ecx, STR_SCR_CAP
-        call json.json_unescape_str
+        call json.unescape
         test rax, rax
         js .err_bad_img
 
@@ -808,7 +793,7 @@ handle_chat_completions:
         mov ecx, RGBA_BUF_CAP
         lea r8, [rsp + frame.png_info]
         lea r9, [rsp + frame.png_scr]
-        call png.png_decode
+        call png.decode
         test rax, rax
         jz .err_bad_img
         mov eax, [rsp + frame.png_info + png.PngInfo.width]
@@ -868,7 +853,7 @@ handle_chat_completions:
     .pa_nx:
         lea rdi, [rsp + frame.doc]
         mov esi, [rsp + frame.part_idx]
-        call json.json_next
+        call json.next
         mov [rsp + frame.part_idx], eax
         jmp .pa_lp
 
@@ -888,7 +873,7 @@ handle_chat_completions:
     .pb_start:
         lea rdi, [rsp + frame.doc]
         mov esi, r15d
-        call json.json_first_child
+        call json.first_child
         mov [rsp + frame.part_idx], eax
     .pb_lp:
         mov ebx, [rsp + frame.part_idx]
@@ -897,26 +882,26 @@ handle_chat_completions:
         lea rdi, [rsp + frame.doc]
         mov esi, ebx
         lea rdx, [rel str_k_type]
-        call json.json_obj_get
+        call json.object_get
         test rax, rax
         js .pb_nx
         lea rdi, [rsp + frame.doc]
         mov esi, eax
         lea rdx, [rel str_t_text]
-        call json.json_tok_str_eq
+        call json.token_equals
         test rax, rax
         jz .pb_nx
         lea rdi, [rsp + frame.doc]
         mov esi, ebx
         lea rdx, [rel str_t_text]
-        call json.json_obj_get
+        call json.object_get
         test rax, rax
         js .pb_nx
         lea rdi, [rsp + frame.doc]
         mov esi, eax
         mov rdx, [rel g_str_scr]
         mov ecx, STR_SCR_CAP
-        call json.json_unescape_str
+        call json.unescape
         test rax, rax
         js .pb_nx
         mov rdi, [rel g_str_scr]
@@ -925,7 +910,7 @@ handle_chat_completions:
     .pb_nx:
         lea rdi, [rsp + frame.doc]
         mov esi, [rsp + frame.part_idx]
-        call json.json_next
+        call json.next
         mov [rsp + frame.part_idx], eax
         jmp .pb_lp
 
@@ -947,7 +932,7 @@ handle_chat_completions:
         mov esi, r15d
         mov rdx, [rel g_str_scr]
         mov ecx, STR_SCR_CAP
-        call json.json_unescape_str
+        call json.unescape
         test rax, rax
         js .msg_next
         mov rdi, [rel g_str_scr]
@@ -957,7 +942,7 @@ handle_chat_completions:
     .msg_next:
         lea rdi, [rsp + frame.doc]
         mov esi, [rsp + frame.msg_idx]
-        call json.json_next
+        call json.next
         mov [rsp + frame.msg_idx], eax
         jmp .msg_lp
 
@@ -995,7 +980,7 @@ handle_chat_completions:
         mov rdi, [rsp + frame.fd]
         lea rsi, [rel str_sse_hdr]
         mov edx, str_sse_hdr_end - str_sse_hdr
-        call net.net_send_all
+        call net.send_all
 
     .init_gen:
         mov qword [rsp + frame.utf8_len], 0
@@ -1167,26 +1152,26 @@ handle_chat_completions:
         mov rdi, [rsp + frame.fd]
         lea rsi, [rel str_sse_done]
         mov edx, str_sse_done_end - str_sse_done
-        call net.net_send_all
+        call net.send_all
         jmp .done
 
     .send_full_json:
         lea rdi, [rsp + frame.jw]
         mov rsi, [rel g_str_scr]
         mov edx, 262144
-        call json.json_w_init
+        call json.writer_init
         lea rdi, [rsp + frame.jw]
         lea rsi, [rel str_cc_pre]
         mov edx, str_cc_pre_end - str_cc_pre
-        call json.json_w_raw
+        call json.writer_raw
         lea rdi, [rsp + frame.jw]
         mov rsi, [rel g_out_text]
         mov rdx, [rsp + frame.total_out]
-        call json.json_w_string
+        call json.writer_string
         lea rdi, [rsp + frame.jw]
         lea rsi, [rel str_cc_mid]
         mov edx, str_cc_mid_end - str_cc_mid
-        call json.json_w_raw
+        call json.writer_raw
         lea rdi, [rsp + frame.jw]
         lea rsi, [rel str_fr_stop]
         mov edx, 4
@@ -1195,11 +1180,11 @@ handle_chat_completions:
         lea rsi, [rel str_fr_length]
         mov edx, 6
     .cc_fr_ok:
-        call json.json_w_string
+        call json.writer_string
         lea rdi, [rsp + frame.jw]
         lea rsi, [rel str_cc_suf]
         mov edx, str_cc_suf_end - str_cc_suf
-        call json.json_w_raw
+        call json.writer_raw
 
         mov rdi, [rsp + frame.fd]
         mov esi, 200
@@ -1252,7 +1237,7 @@ handle_client:
         mov edx, REQ_BUF_CAP
         sub rdx, r13
         jbe .close
-        call net.net_recv_some
+        call net.recv_some
         test rax, rax
         jle .close
         add r13, rax
@@ -1260,7 +1245,7 @@ handle_client:
         mov rdi, r12
         mov rsi, r13
         lea rdx, [rsp + frame.req]
-        call http.http_parse_request
+        call http.parse_request
         cmp rax, http.HTTP_INCOMPLETE
         je .rd_lp
         cmp rax, http.HTTP_OK
@@ -1477,7 +1462,7 @@ _start:
     mov edi, 0x0100007F             // 127.0.0.1 in network byte order
     mov esi, r15d
     mov edx, 16
-    call net.net_tcp_listen
+    call net.tcp_listen
     test rax, rax
     js .fail_net
     mov rbx, rax                    // listen_fd
@@ -1490,7 +1475,7 @@ _start:
 .accept_lp:
     mov rdi, rbx
     xor esi, esi
-    call net.net_tcp_accept
+    call net.tcp_accept
     test rax, rax
     js .accept_lp
     mov rdi, rax
@@ -1536,7 +1521,6 @@ emit codec.text
 emit deflate.text
 emit png.text
 emit http.text
-emit dns.text
 emit linux.text
 emit linux.ipc
 emit linux.net
@@ -1602,7 +1586,7 @@ str_tpl_asst_end:
 str_tpl_end:     byte "<|im_end|>", 10
 str_tpl_end_end:
 
-str_health_body: byte "{\"status\":\"ok\",\"engine\":\"molmo3-kyogre-rdna2\"}"
+str_health_body: byte "{\"status\":\"ok\",\"engine\":\"molmo3-sapphire-rdna2\"}"
 str_health_body_end:
 str_models_body: byte "{\"object\":\"list\",\"data\":[{\"id\":\"molmo3-8b\",\"object\":\"model\",\"owned_by\":\"local-molmo3\"}]}"
 str_models_body_end:

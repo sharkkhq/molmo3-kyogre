@@ -141,7 +141,16 @@ contract m3_engine_init
     inputs    rdi, rsi
     outputs   rax
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm7, flags
-    stack_max 1536
+    stack_max 1792
+    stack_net 0
+end
+
+// m3_engine_init_dev(rdi=M3Engine*, rsi=const char* m3k_path, rdx=const char* dev_path_or_null) -> rax=1 ok / 0 fail
+contract m3_engine_init_dev
+    inputs    rdi, rsi, rdx
+    outputs   rax
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm7, flags
+    stack_max 1792
     stack_net 0
 end
 
@@ -219,7 +228,7 @@ end
 contract _eng_fill_desc
     inputs    rdi, esi, rdx
     outputs   none
-    clobbers  rax, rcx, rdx, rsi, rdi, r8, flags
+    clobbers  rax, rcx, rdx, rsi, rdi, r8, r10, flags
     stack_max 48
     stack_net 0
 end
@@ -398,7 +407,7 @@ _eng_dma_upload:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         test rax, rax
         jz .fail
         lea rdi, [rsp + frame.pm4]
@@ -418,7 +427,7 @@ _eng_dma_upload:
         test rax, rax
         jz .fail
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -458,7 +467,7 @@ m3_engine_read_vram:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
         lea rdi, [rsp + frame.pm4]
@@ -470,7 +479,7 @@ m3_engine_read_vram:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -560,7 +569,7 @@ _eng_lookup_wte_row:
     mov rax, rsi
     imul rax, r8
     add r9, rax
-    xor rcx, rcx
+    xor ecx, ecx
 .lp:
     cmp rcx, r8
     jae .done
@@ -577,7 +586,7 @@ _eng_lookup_wte_row:
 _eng_pick_argmax:
     movss xmm0, [rel e_c_neg_big]   // best_v
     xor eax, eax                    // best_i
-    xor rcx, rcx
+    xor ecx, ecx
 .lp:
     cmp rcx, 256
     jae .done
@@ -666,7 +675,7 @@ _eng_run_argmax_bits:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -705,7 +714,7 @@ _eng_run_argmax_bits:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -766,7 +775,7 @@ _eng_resolve_grounding:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -810,7 +819,7 @@ _eng_resolve_grounding:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -1039,7 +1048,7 @@ _eng_resolve_grounding:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -1227,7 +1236,7 @@ _eng_resolve_grounding:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -1281,7 +1290,7 @@ _eng_resolve_grounding:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -1321,7 +1330,7 @@ _eng_resolve_grounding:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -1369,21 +1378,23 @@ _eng_resolve_grounding:
     ret
 
 // ============================================================================
-// m3_engine_init(rdi=M3Engine*, rsi=const char* m3k_path) -> rax=1 ok / 0 fail
+// m3_engine_init_dev(rdi=M3Engine*, rsi=const char* m3k_path, rdx=const char* dev_path_or_null) -> rax=1 ok / 0 fail
 // ============================================================================
-m3_engine_init:
-    frame save rbx, r12, r13, r14, r15, locals(st: u8[144], fd: i64, code_cur: u64, tmp_c: u32, tmp_s: u32), align 16
+m3_engine_init_dev:
+    frame save rbx, r12, r13, r14, r15, locals(st: u8[144], fd: i64, dev_path: u64, code_cur: u64, tmp_c: u32, tmp_s: u32), align 16
         test rdi, rdi
-        jz .fail
+        jz .fail_early
         test rsi, rsi
-        jz .fail
+        jz .fail_early
         mov rbx, rdi                // eng
         mov r12, rsi                // path
+        mov [rsp + frame.dev_path], rdx
 
-        // Zero engine struct
+        // Zero engine struct & mark DRM fd closed (-1) so destroy never closes stdin (fd 0)
         mov rdi, rbx
         mov esi, M3Engine.SIZE
         call mem.zero
+        mov qword [rbx + M3Engine.dev + amdgpu.AmdgpuDevice.fd], -1
 
         // 1. Open and mmap .m3k file
         mov rdi, sys.AT_FDCWD
@@ -1434,7 +1445,7 @@ m3_engine_init:
         mov r15d, [rbx + M3Engine.hdr + m3k.M3kHeader.num_tensors]
         mov r12, [rbx + M3Engine.hdr + m3k.M3kHeader.tensor_table_off]
         add r12, r14
-        xor rcx, rcx
+        xor ecx, ecx
     .t_lp:
         cmp ecx, r15d
         jae .t_done
@@ -1460,18 +1471,35 @@ m3_engine_init:
         add rax, r14
         mov [rbx + M3Engine.wte_host], rax
 
-        // 2. Open discrete RX 6700 XT
+        // 2. Open dedicated discrete AMDGPU (saturating sum of weights BOs, floor >= 1 GiB to reject iGPUs)
+        mov rdx, [rbx + M3Engine.hdr + m3k.M3kHeader.bo_byte_len + 0]
+        add rdx, [rbx + M3Engine.hdr + m3k.M3kHeader.bo_byte_len + 8]
+        jc .vram_sat
+        add rdx, [rbx + M3Engine.hdr + m3k.M3kHeader.bo_byte_len + 16]
+        jc .vram_sat
+        add rdx, [rbx + M3Engine.hdr + m3k.M3kHeader.bo_byte_len + 24]
+        jnc .vram_sum_ok
+    .vram_sat:
+        mov rdx, -1
+    .vram_sum_ok:
+        mov eax, gdisp.GPU_MIN_DISCRETE_VRAM
+        cmp rdx, rax
+        jae .vram_floor_ok
+        mov rdx, rax
+    .vram_floor_ok:
         lea rdi, [rbx + M3Engine.dev]
-        call amdgpu.amdgpu_open_auto
+        mov rsi, [rsp + frame.dev_path]
+        call gdisp.gpu_open_discrete
         test rax, rax
         jnz .fail
+        mov [rbx + M3Engine.dev + amdgpu.AmdgpuDevice._pad0], rdx
 
         // 3. Allocate bo_code (256 KiB) and bo_io (64 MiB GTT)
         lea rdi, [rbx + M3Engine.dev]
         mov esi, 262144
         mov edx, gt.GPU_MEM_HOST_VISIBLE | gt.GPU_MEM_HOST_COHERENT | gt.GPU_MEM_SHADER_CODE
         lea rcx, [rbx + M3Engine.bo_code]
-        call amdgpu.amdgpu_bo_alloc
+        call amdgpu.bo_alloc
         test rax, rax
         jnz .fail
 
@@ -1479,7 +1507,7 @@ m3_engine_init:
         mov esi, ENG_IO_BYTES
         mov edx, gt.GPU_MEM_HOST_VISIBLE | gt.GPU_MEM_HOST_COHERENT | gt.GPU_MEM_STORAGE_BUF
         lea rcx, [rbx + M3Engine.bo_io]
-        call amdgpu.amdgpu_bo_alloc
+        call amdgpu.bo_alloc
         test rax, rax
         jnz .fail
 
@@ -1743,7 +1771,7 @@ m3_engine_init:
         mov edx, gt.GPU_MEM_DEVICE_LOCAL | gt.GPU_MEM_STORAGE_BUF
         imul rcx, r12, gt.GpuSlab.SIZE
         lea rcx, [rbx + M3Engine.bo_weights + rcx]
-        call amdgpu.amdgpu_bo_alloc
+        call amdgpu.bo_alloc
         test rax, rax
         jnz .fail
 
@@ -1783,7 +1811,7 @@ m3_engine_init:
         lea rdi, [rbx + M3Engine.dev]
         mov edx, gt.GPU_MEM_DEVICE_LOCAL | gt.GPU_MEM_STORAGE_BUF
         lea rcx, [rbx + M3Engine.bo_kv]
-        call amdgpu.amdgpu_bo_alloc
+        call amdgpu.bo_alloc
         test rax, rax
         jnz .fail
 
@@ -1912,7 +1940,7 @@ m3_engine_init:
         lea rdi, [rbx + M3Engine.dev]
         mov edx, gt.GPU_MEM_DEVICE_LOCAL | gt.GPU_MEM_STORAGE_BUF
         lea rcx, [rbx + M3Engine.bo_scratch]
-        call amdgpu.amdgpu_bo_alloc
+        call amdgpu.bo_alloc
         test rax, rax
         jnz .fail
 
@@ -2108,13 +2136,23 @@ m3_engine_init:
         mov rdi, [rsp + frame.fd]
         call linux.close
     .fail:
+        mov rdi, rbx
+        call m3_engine_destroy
+    .fail_early:
         xor eax, eax
     .done:
     end
     ret
 
 // ============================================================================
-// m3_engine_destroy(rdi=M3Engine*)
+// m3_engine_init(rdi=M3Engine*, rsi=const char* m3k_path) -> rax=1 ok / 0 fail
+// ============================================================================
+m3_engine_init:
+    xor edx, edx
+    jmp m3_engine_init_dev
+
+// ============================================================================
+// m3_engine_destroy(rdi=M3Engine*) — idempotent full cleanup of BOs, DRM fd, mmaps
 // ============================================================================
 m3_engine_destroy:
     frame save rbx, r12, align 16
@@ -2130,36 +2168,51 @@ m3_engine_destroy:
         je .wb_nx
         lea rdi, [rbx + M3Engine.dev]
         lea rsi, [rbx + M3Engine.bo_weights + rax]
-        call amdgpu.amdgpu_bo_free
+        call amdgpu.bo_free
     .wb_nx:
         inc r12d
         jmp .wb_lp
     .wb_done:
+        cmp qword [rbx + M3Engine.bo_kv + gt.GpuSlab.size], 0
+        je .no_kv_free
         lea rdi, [rbx + M3Engine.dev]
         lea rsi, [rbx + M3Engine.bo_kv]
-        call amdgpu.amdgpu_bo_free
+        call amdgpu.bo_free
+    .no_kv_free:
+        cmp qword [rbx + M3Engine.bo_scratch + gt.GpuSlab.size], 0
+        je .no_scr_free
         lea rdi, [rbx + M3Engine.dev]
         lea rsi, [rbx + M3Engine.bo_scratch]
-        call amdgpu.amdgpu_bo_free
+        call amdgpu.bo_free
+    .no_scr_free:
+        cmp qword [rbx + M3Engine.bo_code + gt.GpuSlab.size], 0
+        je .no_code_free
         lea rdi, [rbx + M3Engine.dev]
         lea rsi, [rbx + M3Engine.bo_code]
-        call amdgpu.amdgpu_bo_free
+        call amdgpu.bo_free
+    .no_code_free:
+        cmp qword [rbx + M3Engine.bo_io + gt.GpuSlab.size], 0
+        je .no_io_free
         lea rdi, [rbx + M3Engine.dev]
         lea rsi, [rbx + M3Engine.bo_io]
-        call amdgpu.amdgpu_bo_free
+        call amdgpu.bo_free
+    .no_io_free:
         lea rdi, [rbx + M3Engine.dev]
-        call amdgpu.amdgpu_close
+        call amdgpu.close
         mov rdi, [rbx + M3Engine.grd_host]
         test rdi, rdi
         jz .no_gh_free
         mov esi, GRD_HOST_BYTES
         call linux.munmap
+        mov qword [rbx + M3Engine.grd_host], 0
     .no_gh_free:
         mov rdi, [rbx + M3Engine.m3k_map]
         test rdi, rdi
         jz .done
         mov rsi, [rbx + M3Engine.m3k_size]
         call linux.munmap
+        mov qword [rbx + M3Engine.m3k_map], 0
+        mov qword [rbx + M3Engine.m3k_size], 0
     .done:
     end
     ret
@@ -2228,7 +2281,7 @@ m3_engine_encode_image:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -2572,7 +2625,7 @@ m3_engine_encode_image:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -2582,7 +2635,7 @@ m3_engine_encode_image:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -2618,7 +2671,7 @@ m3_engine_encode_image:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -2697,7 +2750,7 @@ m3_engine_encode_image:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -2736,7 +2789,7 @@ m3_engine_encode_image:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -2813,7 +2866,7 @@ m3_engine_encode_image:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -2973,7 +3026,7 @@ m3_engine_encode_image:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -3031,7 +3084,7 @@ m3_engine_encode_image:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -3295,7 +3348,7 @@ m3_engine_encode_image:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -3501,7 +3554,7 @@ m3_engine_prefill:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -3854,7 +3907,7 @@ m3_engine_prefill:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -3864,7 +3917,7 @@ m3_engine_prefill:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -3917,7 +3970,7 @@ m3_engine_prefill:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -4100,7 +4153,7 @@ m3_engine_prefill:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -4218,7 +4271,7 @@ m3_engine_decode_step:
         lea rdi, [rsp + frame.pm4]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
         mov edx, ENG_IB_BYTES >> 2
-        call apm4.amd_pm4_init
+        call apm4.init
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_begin
 
@@ -4759,7 +4812,7 @@ m3_engine_decode_step:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]
@@ -4779,7 +4832,7 @@ m3_engine_decode_step:
         lea rdi, [rsp + frame.pm4]
         call gdisp.gpu_ib_end
         lea rdi, [rsp + frame.pm4]
-        call apm4.amd_pm4_len_bytes
+        call apm4.len_bytes
         mov edx, eax
         lea rdi, [rbx + M3Engine.dev]
         mov rsi, [rbx + M3Engine.bo_io + gt.GpuSlab.gpu_va]

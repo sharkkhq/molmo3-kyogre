@@ -18,7 +18,7 @@ export k_m3_point_to_pixels, function
 
 region text, alloc, exec, align=16
 k_b64_decode:           jmp codec.base64_decode
-k_png_decode:           jmp png.png_decode
+k_png_decode:           jmp png.decode
 k_jpg_decode:           jmp jpg.jpg_decode
 k_m3_select_tiling:     jmp imgp.m3_select_tiling
 k_m3_preprocess_rgba:   jmp imgp.m3_preprocess_rgba

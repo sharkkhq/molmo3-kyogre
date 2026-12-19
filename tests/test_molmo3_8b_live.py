@@ -2,6 +2,7 @@
 """Live end-to-end visual verification & throughput benchmark on REAL allenai/Molmo3-8B!"""
 import base64
 import json
+import os
 import re
 import subprocess
 import sys
@@ -9,10 +10,43 @@ import time
 import urllib.request
 
 
+def resolve_ui_font() -> str:
+    """Find a valid TTF font so ImageMagick renders visible text instead of blank glyph boxes."""
+    try:
+        out = subprocess.run(
+            ["fc-match", "sans", "-f", "%{file}"],
+            capture_output=True, text=True, check=False,
+        ).stdout.strip()
+        if out and os.path.isfile(out):
+            return out
+    except OSError:
+        pass
+
+    preferred = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    for path in preferred:
+        if os.path.isfile(path):
+            return path
+
+    for root, _dirs, files in os.walk("/usr/share/fonts"):
+        for fname in files:
+            low = fname.lower()
+            if low.endswith(".ttf") and any(k in low for k in ("dejavusans", "notosans", "liberationsans")):
+                return os.path.join(root, fname)
+    raise RuntimeError("No usable TTF font found for ImageMagick UI screenshot")
+
+
 def make_ui_screenshot(png_path: str, jpg_path: str):
     """Render a crisp synthetic UI screenshot for visual verification OCR + layout testing."""
+    font = resolve_ui_font()
     subprocess.run([
-        "magick", "-size", "640x360", "xc:#1e1e2e",
+        "magick", "-size", "640x360", "xc:#1e1e2e", "-font", font,
         "-fill", "#cdd6f4", "-pointsize", "28", "-annotate", "+30+50", "Kyogre Inference Settings",
         "-fill", "#f38ba8", "-draw", "roundrectangle 30,80 610,135 8,8",
         "-fill", "#11111b", "-pointsize", "22", "-annotate", "+48+115", "ERROR: Port 8090 already in use",
