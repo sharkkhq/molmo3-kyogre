@@ -254,16 +254,48 @@ gpu_open_discrete:
 	end
 	ret
 
-// Emit once at the beginning of a compute IB: flush/inv I-cache, K/V/L1, and GL2.
+// Emit once at the beginning of a compute IB: flush/inv I-cache, K/V/L1, and GL2,
+// and initialize invariant zero compute SH registers (RSRC3, RESOURCE_LIMITS, TMPRING_SIZE) once per IB.
+// Atomic rollback on PM4 stream overflow.
 gpu_ib_begin:
-	frame save align 16
+	frame save rbx, r12, align 16
 		test rdi, rdi
-		jz .fail
+		jz .fail_no_rb
+		mov rbx, rdi
+		mov r12, [rbx + apm4.AmdPm4Stream.dwords]
 		mov esi, apm4r.GCR_GLI_INV_ALL | apm4r.GCR_GLK_INV | apm4r.GCR_GLV_INV | apm4r.GCR_GL1_INV | apm4r.GCR_GL2_WB | apm4r.GCR_GL2_INV
 		mov edx, apm4r.PM4_SHADER_TYPE_COMPUTE
 		call apm4.emit_acquire_mem
+		test rax, rax
+		jz .fail_rb
+
+		mov rdi, rbx
+		mov esi, ag10r.COMPUTE_PGM_RSRC3
+		xor edx, edx
+		mov ecx, apm4r.PM4_SHADER_TYPE_COMPUTE
+		call apm4.emit_set_sh_reg1
+		test rax, rax
+		jz .fail_rb
+
+		mov rdi, rbx
+		mov esi, ag10r.COMPUTE_RESOURCE_LIMITS
+		xor edx, edx
+		mov ecx, apm4r.PM4_SHADER_TYPE_COMPUTE
+		call apm4.emit_set_sh_reg1
+		test rax, rax
+		jz .fail_rb
+
+		mov rdi, rbx
+		mov esi, ag10r.COMPUTE_TMPRING_SIZE
+		xor edx, edx
+		mov ecx, apm4r.PM4_SHADER_TYPE_COMPUTE
+		call apm4.emit_set_sh_reg1
+		test rax, rax
+		jz .fail_rb
 		jmp .done
-	.fail:
+	.fail_rb:
+		mov [rbx + apm4.AmdPm4Stream.dwords], r12
+	.fail_no_rb:
 		xor eax, eax
 	.done:
 	end
@@ -422,32 +454,8 @@ gpu_emit_dispatch:
 		test rax, rax
 		jz .fail_rb
 
-		// 3. COMPUTE_PGM_RSRC3 = 0, COMPUTE_RESOURCE_LIMITS = 0, COMPUTE_TMPRING_SIZE = 0
-		mov rdi, rbx
-		mov esi, ag10r.COMPUTE_PGM_RSRC3
-		xor edx, edx
-		mov ecx, apm4r.PM4_SHADER_TYPE_COMPUTE
-		call apm4.emit_set_sh_reg1
-		test rax, rax
-		jz .fail_rb
-
-		mov rdi, rbx
-		mov esi, ag10r.COMPUTE_RESOURCE_LIMITS
-		xor edx, edx
-		mov ecx, apm4r.PM4_SHADER_TYPE_COMPUTE
-		call apm4.emit_set_sh_reg1
-		test rax, rax
-		jz .fail_rb
-
-		mov rdi, rbx
-		mov esi, ag10r.COMPUTE_TMPRING_SIZE
-		xor edx, edx
-		mov ecx, apm4r.PM4_SHADER_TYPE_COMPUTE
-		call apm4.emit_set_sh_reg1
-		test rax, rax
-		jz .fail_rb
-
-		// 4. COMPUTE_START_X/Y/Z = 0, COMPUTE_NUM_THREAD_X/Y/Z = local_x/y/z
+		// 3. COMPUTE_START_X/Y/Z = 0, COMPUTE_NUM_THREAD_X/Y/Z = local_x/y/z
+		//    (COMPUTE_PGM_RSRC3, RESOURCE_LIMITS, TMPRING_SIZE are zeroed once in gpu_ib_begin)
 		xor eax, eax
 		mov [rsp + frame.regs + 0], eax
 		mov [rsp + frame.regs + 4], eax
