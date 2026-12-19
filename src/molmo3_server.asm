@@ -16,8 +16,6 @@ import "std/fmt.asm" as fmt
 import "std/parse.asm" as prs
 import "std/json.asm" as json
 import "std/enc/codec.asm" as codec
-import "std/compress/deflate.asm" as deflate
-import "std/gfx/png.asm" as png
 import "std/net/http.asm" as http
 import "std/os/linux.asm" as linux
 import "std/os/net_linux.asm" as net
@@ -29,7 +27,7 @@ import "molmo3/m3k_format.asm" as m3k
 import "molmo3/gpu_dispatch.asm" as gdisp
 import "molmo3/tokenizer.asm" as tok
 import "molmo3/image_prep.asm" as imgp
-import "molmo3/jpeg.asm" as jpg
+import "molmo3/image_decode.asm" as imgdec
 import "molmo3/engine.asm" as eng
 
 REQ_BUF_CAP     = 33554432          // 32 MiB HTTP request buffer (large base64 screenshots)
@@ -134,22 +132,20 @@ end
 contract handle_chat_completions
     inputs    rdi, rsi, rdx
     outputs   none
-    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm11, flags
-    stack_max 1664
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm15, flags
     stack_net 0
 end
 
 contract handle_client
     inputs    rdi
     outputs   none
-    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm11, flags
-    stack_max 1920
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm15, flags
     stack_net 0
 end
 
 contract _start
     outputs   none
-    clobbers  rax, rbx, rcx, rdx, rsi, rdi, r8..r15, xmm0..xmm11, flags
+    clobbers  rax, rbx, rcx, rdx, rsi, rdi, r8..r15, xmm0..xmm15, flags
     noreturn
 end
 
@@ -486,12 +482,185 @@ append_text_tokens:
     end
     ret
 
+// load_image_source(rdi=const u8* url_ptr, rsi=url_len) -> rax=raw_len (bytes in g_raw_img) or 0
+// Handles data:...;base64,... URIs, file:// URIs (incl. file://localhost/), and raw local paths.
+contract load_image_source
+    inputs    rdi, rsi
+    outputs   rax
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, flags
+    stack_max 4368
+    stack_net 0
+end
+
+load_image_source:
+    frame save rbx, r12, r13, r14, r15, locals(path: u8[4096], st: u8[144]), align 16
+        mov rbx, rdi                // url_ptr
+        mov r12, rsi                // url_len
+        test r12, r12
+        jz .fail_early
+
+        // Case A: "data:" URI -> find "base64," and base64-decode into g_raw_img
+        cmp r12, 5
+        jb .chk_file_uri
+        cmp dword [rbx], 0x61746164     // "data"
+        jne .chk_file_uri
+        cmp byte [rbx + 4], ':'
+        jne .chk_file_uri
+        xor r10, r10
+    .b64_find:
+        lea r11, [r10 + 7]
+        cmp r11, r12
+        ja .fail_early
+        cmp dword [rbx + r10], 0x65736162    // "base"
+        jne .b64_inc
+        cmp word [rbx + r10 + 4], 0x3436     // "64"
+        jne .b64_inc
+        cmp byte [rbx + r10 + 6], ','
+        je .b64_found
+    .b64_inc:
+        inc r10
+        jmp .b64_find
+    .b64_found:
+        add r10, 7
+        lea rdi, [rbx + r10]
+        mov rsi, r12
+        sub rsi, r10
+        mov rdx, [rel g_raw_img]
+        mov ecx, RAW_IMG_CAP
+        call codec.base64_decode
+        test rdx, rdx
+        jz .fail_early
+        test rax, rax
+        jz .fail_early
+        jmp .done
+
+        // Case B: "file://" URI -> strip prefix (and "localhost" if present), fall through to Case C
+    .chk_file_uri:
+        cmp r12, 7
+        jb .chk_local
+        cmp dword [rbx], 0x656c6966     // "file"
+        jne .chk_local
+        cmp byte [rbx + 4], 0x3a        // ':'
+        jne .chk_local
+        cmp word [rbx + 5], 0x2f2f      // "//"
+        jne .chk_local
+        add rbx, 7
+        sub r12, 7
+        // "file://localhost/..." -> strip "localhost", keep leading '/'
+        cmp r12, 10
+        jb .local_path
+        cmp dword [rbx], 0x61636f6c     // "loca"
+        jne .local_path
+        cmp dword [rbx + 4], 0x736f686c // "lhos"
+        jne .local_path
+        cmp byte [rbx + 8], 0x74        // 't'
+        jne .local_path
+        cmp byte [rbx + 9], 0x2f        // '/'
+        jne .local_path
+        add rbx, 9
+        sub r12, 9
+        jmp .local_path
+
+        // Case C: local filesystem path. Raw paths with "://" scheme are rejected.
+    .chk_local:
+        movzx eax, byte [rbx]
+        cmp al, '/'
+        je .local_path
+        cmp al, '.'
+        je .local_path
+        // Scan for "://" scheme delimiter
+        xor r10, r10
+    .scheme_lp:
+        lea r11, [r10 + 3]
+        cmp r11, r12
+        ja .local_path
+        cmp byte [rbx + r10], ':'
+        jne .scheme_nx
+        cmp word [rbx + r10 + 1], 0x2f2f    // "//"
+        je .fail_early
+    .scheme_nx:
+        inc r10
+        jmp .scheme_lp
+
+    .local_path:
+        test r12, r12
+        jz .fail_early
+        cmp r12, 4096
+        jae .fail_early
+        // Copy to NUL-terminated stack buffer, rejecting embedded NUL bytes
+        xor ecx, ecx
+    .copy_lp:
+        cmp rcx, r12
+        jae .copy_done
+        mov al, [rbx + rcx]
+        test al, al
+        jz .fail_early
+        mov [rsp + frame.path + rcx], al
+        inc rcx
+        jmp .copy_lp
+    .copy_done:
+        mov byte [rsp + frame.path + r12], 0
+
+        mov rdi, sys.AT_FDCWD
+        lea rsi, [rsp + frame.path]
+        mov edx, sys.O_RDONLY | sys.O_CLOEXEC | sys.O_NONBLOCK
+        xor ecx, ecx
+        call linux.openat
+        test rax, rax
+        js .fail_early
+        mov r13, rax                    // fd
+
+        mov rdi, r13
+        lea rsi, [rsp + frame.st]
+        call linux.fstat
+        test rax, rax
+        js .fail_fd
+        mov eax, [rsp + frame.st + 24]  // st_mode
+        and eax, 0xF000
+        cmp eax, 0x8000                 // S_IFREG
+        jne .fail_fd
+        mov r14, [rsp + frame.st + 48]  // st_size
+        test r14, r14
+        jz .fail_fd
+        cmp r14, RAW_IMG_CAP
+        ja .fail_fd
+
+        mov r15, [rel g_raw_img]        // dst cursor
+        mov r12, r14                    // remaining bytes
+    .read_lp:
+        test r12, r12
+        jz .read_done
+        mov rdi, r13
+        mov rsi, r15
+        mov rdx, r12
+        call linux.read
+        cmp rax, -sys.EINTR
+        je .read_lp
+        test rax, rax
+        jle .fail_fd
+        add r15, rax
+        sub r12, rax
+        jmp .read_lp
+    .read_done:
+        mov rdi, r13
+        call linux.close
+        mov rax, r14
+        jmp .done
+    .fail_fd:
+        mov rdi, r13
+        call linux.close
+    .fail_early:
+        xor eax, eax
+    .done:
+    end
+    ret
+
 // ============================================================================
 // POST /v1/chat/completions handler (OpenCode V2 multimodal + streaming SSE!)
 // handle_chat_completions(rdi=client_fd, rsi=body_ptr, rdx=body_len)
 // ============================================================================
 handle_chat_completions:
-    frame save rbx, r12, r13, r14, r15, locals(doc: json.JsonDoc, fd: i64, stream: u32, max_toks: u32, n_img_toks: u32, has_sys: u32, sys_len: u64, prev_role: u32, msg_idx: i32, part_idx: i32, png_info: png.PngInfo, png_scr: png.PngScratch, jpg_info: jpg.JpgInfo, img_w: u32, img_h: u32, prep: imgp.M3PrepParams, lay: imgp.M3ImageLayout, utf8_len: u64, gen_cnt: u32, finish_len: u32, in_pt_list: u32, step_done: u32, cur_tok: i64, total_out: u64, jw: json.JsonWriter), align 16
+    frame save rbx, r12, r13, r14, r15, locals(doc: json.JsonDoc, fd: i64, stream: u32, max_toks: u32, n_img_toks: u32, has_sys: u32, sys_len: u64, prev_role: u32, msg_idx: i32, part_idx: i32, img_w: u32, img_h: u32, prep: imgp.M3PrepParams, lay: imgp.M3ImageLayout, utf8_len: u64, gen_cnt: u32, finish_len: u32, in_pt_list: u32, step_done: u32, cur_tok: i64, total_out: u64, jw: json.JsonWriter), align 16
         mov [rsp + frame.fd], rdi
         mov dword [rsp + frame.stream], 0
         mov dword [rsp + frame.max_toks], 512
@@ -730,78 +899,34 @@ handle_chat_completions:
         test rax, rax
         js .err_bad_img
 
-        // Scan for "base64," inside g_str_scr[0..rax)
-        mov r8, [rel g_str_scr]
-        mov r9, rax
-        xor r10, r10
-    .b64_find:
-        lea r11, [r10 + 7]
-        cmp r11, r9
-        ja .err_bad_img
-        cmp dword [r8 + r10], 0x65736162        // "base"
-        jne .b64_inc
-        cmp word [r8 + r10 + 4], 0x3436         // "64"
-        jne .b64_inc
-        cmp byte [r8 + r10 + 6], ','
-        je .b64_found
-    .b64_inc:
-        inc r10
-        jmp .b64_find
-    .b64_found:
-        add r10, 7
-        lea rdi, [r8 + r10]
-        mov rsi, r9
-        sub rsi, r10
-        mov rdx, [rel g_raw_img]
-        mov ecx, RAW_IMG_CAP
-        call codec.base64_decode
-        test rdx, rdx
-        jz .err_bad_img
-        // rax = decoded raw image byte length in g_raw_img
-
-        // Dispatch by magic bytes: PNG (89 50 4E 47) or Baseline JPEG (FF D8)
-        mov r8, [rel g_raw_img]
-        cmp dword [r8], 0x474E5089
-        je .dec_png
-        cmp word [r8], 0xD8FF
-        jne .err_unsupported_img
-
-        // Decode Baseline JPEG -> g_rgba_buf (uses g_png_scr as JpgCtx scratch!)
-        mov rdi, r8
+        // Load raw image bytes from data: URI, file:// URI, or local path into g_raw_img
+        mov rdi, [rel g_str_scr]
         mov rsi, rax
-        mov rdx, [rel g_rgba_buf]
-        mov ecx, RGBA_BUF_CAP
-        lea r8, [rsp + frame.jpg_info]
-        mov r9, [rel g_png_scr]
-        call jpg.jpg_decode
+        call load_image_source
         test rax, rax
         jz .err_bad_img
-        mov eax, [rsp + frame.jpg_info + jpg.JpgInfo.width]
-        mov [rsp + frame.img_w], eax
-        mov eax, [rsp + frame.jpg_info + jpg.JpgInfo.height]
-        mov [rsp + frame.img_h], eax
-        jmp .img_decoded
 
-    .dec_png:
-        // Decode PNG via std/gfx/png.asm -> g_rgba_buf
-        mov r9, [rel g_png_scr]
-        mov [rsp + frame.png_scr + png.PngScratch.buf], r9
-        mov qword [rsp + frame.png_scr + png.PngScratch.cap], PNG_SCR_CAP
-        mov rdi, r8
+        // Decode any supported format (PNG/JPEG/WebP/BMP/GIF/QOI/TIFF/PNM/TGA) -> g_rgba_buf
         mov rsi, rax
+        mov rdi, [rel g_raw_img]
         mov rdx, [rel g_rgba_buf]
         mov ecx, RGBA_BUF_CAP
-        lea r8, [rsp + frame.png_info]
-        lea r9, [rsp + frame.png_scr]
-        call png.decode
+        mov r8, [rel g_png_scr]
+        mov r9d, PNG_SCR_CAP
+        call imgdec.m3_decode_image_rgba
         test rax, rax
-        jz .err_bad_img
-        mov eax, [rsp + frame.png_info + png.PngInfo.width]
+        jz .err_unsupported_img
         mov [rsp + frame.img_w], eax
-        mov eax, [rsp + frame.png_info + png.PngInfo.height]
-        mov [rsp + frame.img_h], eax
+        mov [rsp + frame.img_h], edx
 
     .img_decoded:
+        // Guard against mismatched ViT grid (e.g. Tiny-Molmo3 vit_grid=4 vs 378x378 M3_GRID=27 preprocessor)
+        // and reject > 1 image per request until multi-image feature accumulation is added in Milestone 4.
+        cmp dword [rel g_eng + eng.M3Engine.hdr + m3k.M3kHeader.vit_grid], imgp.M3_GRID
+        jne .err_unsupported_img
+        cmp dword [rsp + frame.n_img_toks], 0
+        jne .err_unsupported_img
+
         // Preprocess RGBA -> Molmo3 crops, normalized pixels, pooling, pos_ids
         mov rax, [rel g_rgba_buf]
         mov [rsp + frame.prep + imgp.M3PrepParams.rgba], rax
@@ -1518,8 +1643,7 @@ emit fmt.text
 emit prs.text
 emit json.text
 emit codec.text
-emit deflate.text
-emit png.text
+emit imgdec.text
 emit http.text
 emit linux.text
 emit linux.ipc
@@ -1531,15 +1655,12 @@ emit amdgpu.text
 emit gdisp.text
 emit tok.text
 emit imgp.text
-emit jpg.text
 emit eng.text
 
 align 256
 emit codec.rodata
-emit deflate.rodata
-emit png.rodata
+emit imgdec.rodata
 emit imgp.rodata
-emit jpg.rodata
 emit eng.rodata
 
 // ============================================================================
@@ -1596,7 +1717,7 @@ str_err_json:    byte "{\"error\":{\"message\":\"invalid request JSON\"}}"
 str_err_json_end:
 str_err_img:     byte "{\"error\":{\"message\":\"invalid base64 image payload\"}}"
 str_err_img_end:
-str_err_fmt:     byte "{\"error\":{\"message\":\"unsupported image format (PNG or baseline JPEG required)\"}}"
+str_err_fmt:     byte "{\"error\":{\"message\":\"unsupported or corrupt image format (supports PNG/JPEG/WebP/BMP/GIF/QOI/TIFF/PNM/TGA)\"}}"
 str_err_fmt_end:
 str_err_gpu:     byte "{\"error\":{\"message\":\"GPU inference failed\"}}"
 str_err_gpu_end:

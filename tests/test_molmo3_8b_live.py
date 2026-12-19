@@ -57,6 +57,9 @@ def make_ui_screenshot(png_path: str, jpg_path: str):
         "-depth", "8", "PNG32:" + png_path,
     ], check=True)
     subprocess.run(["magick", png_path, "-quality", "92", jpg_path], check=True)
+    subprocess.run(["magick", png_path, "-quality", "90", "build/ui_verify_test.webp"], check=True)
+    subprocess.run(["magick", png_path, "-quality", "92", "-interlace", "Plane", "build/ui_verify_prog.jpg"], check=True)
+    subprocess.run(["magick", png_path, "-depth", "16", "PNG48:build/ui_verify_16bit.png"], check=True)
 
 
 def post_chat(base: str, messages: list, stream: bool = True, max_tokens: int = 128):
@@ -210,6 +213,55 @@ def main():
         }], stream=False, max_tokens=64)
         print(f"Absent obj   ({tot:.2f}s): {txt_none!r}")
         assert re.findall(r"\((\d+),(\d+)\)#\d+", txt_none) == []
+
+        # Test 5: Multi-format image decoding + local file path / file:// URI loading
+        print("\n=== Test 5: WebP file:// URI, Progressive JPEG local path, 16-bit PNG ===")
+        webp_path = os.path.abspath("build/ui_verify_test.webp")
+        prog_jpg_path = os.path.abspath("build/ui_verify_prog.jpg")
+        png16_path = os.path.abspath("build/ui_verify_16bit.png")
+
+        # 5a. WebP via file:// URI (zero base64!)
+        txt_webp, _, tot, _ = post_chat(base, [{
+            "role": "system",
+            "content": "You are a concise UI visual verification assistant. Reply in plain text only.",
+        }, {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"file://{webp_path}"}},
+                {"type": "text", "text": "Transcribe the exact error text shown in the pink banner."},
+            ],
+        }], stream=True, max_tokens=64)
+        print(f"WebP file://  ({tot:.2f}s): {txt_webp!r}")
+        assert "8090" in txt_webp, f"Expected 8090 in WebP response, got: {txt_webp!r}"
+
+        # 5b. Progressive JPEG via raw local file path (zero base64!)
+        txt_prog, _, tot, _ = post_chat(base, [{
+            "role": "system",
+            "content": "You are a concise UI visual verification assistant. Reply in plain text only.",
+        }, {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": prog_jpg_path}},
+                {"type": "text", "text": "Read the two button labels shown at the bottom."},
+            ],
+        }], stream=False, max_tokens=64)
+        print(f"ProgJPG path  ({tot:.2f}s): {txt_prog!r}")
+        assert "Save" in txt_prog and "Cancel" in txt_prog, f"Expected Save/Cancel in progressive JPEG response, got: {txt_prog!r}"
+
+        # 5c. 16-bit PNG via data: URI
+        b64_png16 = base64.b64encode(open(png16_path, "rb").read()).decode("ascii")
+        txt_png16, _, tot, _ = post_chat(base, [{
+            "role": "system",
+            "content": "You are a concise UI visual verification assistant. Reply in plain text only.",
+        }, {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png16}"}},
+                {"type": "text", "text": "Transcribe the exact error text shown in the pink banner."},
+            ],
+        }], stream=False, max_tokens=64)
+        print(f"16-bit PNG    ({tot:.2f}s): {txt_png16!r}")
+        assert "8090" in txt_png16, f"Expected 8090 in 16-bit PNG response, got: {txt_png16!r}"
 
         print("\nMOLMO3_8B_LIVE_VISUAL_VERIFICATION_PASS!")
     finally:

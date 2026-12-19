@@ -41,7 +41,7 @@ SH_GRD_GATHER  = 15
 SH_COUNT       = 16
 
 ENG_MAX_IMG_TOKS = 1600
-ENG_PREFILL_CHUNK = 512
+ENG_PREFILL_CHUNK = 1536            // Fits full 1080p image (~1200 tok) in 1 chunk for exact bidirectional vision attention!
 ENG_IO_BYTES     = 67108864         // 64 MiB GTT staging + PM4 IB
 ENG_IB_BYTES     = 262144           // 256 KiB PM4 IB (holds >1,500 dispatches!)
 ENG_STG_OFF      = 262144           // Staging data starts after PM4 IB inside bo_io
@@ -1876,7 +1876,7 @@ m3_engine_init_dev:
         and rax, ~4095
         mov [rbx + M3Engine.off_max_kv], rax
 
-        add rax, 4096
+        add rax, 8192                   // up to 2048 u32s (>= ENG_PREFILL_CHUNK = 1536)
         mov [rbx + M3Engine.off_argmax], rax
         add rax, 4096
         mov [rbx + M3Engine.off_logits], rax
@@ -1930,7 +1930,7 @@ m3_engine_init_dev:
         imul r8, 12                     // generous 12x [N_tot, vit_h] (~360 MiB for 8B, 1.5 MiB for tiny)
         // Add 64 MiB floor for connector/LLM chunks if 8B (or 8 MiB if tiny)
         mov edx, [rbx + M3Engine.hdr + m3k.M3kHeader.llm_inter]
-        imul r9, rdx, ENG_PREFILL_CHUNK * 16
+        imul r9, rdx, ENG_PREFILL_CHUNK * 20
         cmp r8, r9
         jae .ws_ok
         mov r8, r9
@@ -2223,6 +2223,23 @@ m3_engine_destroy:
 // ============================================================================
 m3_engine_encode_image:
     frame save rbx, r12, r13, r14, r15, locals(pm4: apm4.AmdPm4Stream, desc: acs.AmdCsDispatchDesc, pixels: u64, pooling: u64, pos_ids: u64, n_crops: u32, n_toks: u32, n_patches: u32, n_tot: u32, va_x: u64, va_norm: u64, va_q: u64, va_k: u64, va_v: u64, va_ao: u64, va_h0: u64, va_h1: u64, layer: u32, _p0: u32), align 16
+        test rdi, rdi
+        jz .fail
+        test rsi, rsi
+        jz .fail
+        test rdx, rdx
+        jz .fail
+        test rcx, rcx
+        jz .fail
+        test r8d, r8d
+        jz .fail
+        cmp r8d, 9
+        ja .fail
+        test r9d, r9d
+        jz .fail
+        cmp r9d, ENG_MAX_IMG_TOKS
+        ja .fail
+
         mov rbx, rdi
         mov [rsp + frame.pixels], rsi
         mov [rsp + frame.pooling], rdx
@@ -2233,9 +2250,29 @@ m3_engine_encode_image:
         // n_patches = grid * grid, n_tot = n_crops * n_patches
         mov eax, [rbx + M3Engine.hdr + m3k.M3kHeader.vit_grid]
         imul eax, eax
+        test eax, eax
+        jz .fail
         mov [rsp + frame.n_patches], eax
         imul eax, r8d
         mov [rsp + frame.n_tot], eax
+
+        // Bounds-check every pooling[0 .. n_toks*4 - 1] entry on CPU before submitting ANY GPU work
+        // (prevents out-of-bounds GPU page faults when vit_grid mismatches preprocessor!).
+        mov r10d, r9d
+        shl r10d, 2
+        xor r11d, r11d
+    .chk_pool_lp:
+        cmp r11d, r10d
+        jae .chk_pool_ok
+        mov r12d, [rdx + r11 * 4]
+        cmp r12d, -1
+        je .chk_pool_nx
+        cmp r12d, eax
+        jae .fail
+    .chk_pool_nx:
+        inc r11d
+        jmp .chk_pool_lp
+    .chk_pool_ok:
 
         // Partition bo_scratch + off_work for ViT:
         //   chunk = align_up(n_tot * vit_hidden * 4, 4096)
@@ -3370,6 +3407,40 @@ m3_engine_encode_image:
 // ============================================================================
 m3_engine_prefill:
     frame save rbx, r12, r13, r14, r15, locals(pm4: apm4.AmdPm4Stream, desc: acs.AmdCsDispatchDesc, pids: u64, mkvp: u64, plen: u32, nimg: u32, pos0: u32, m_cur: u32, img_cur: u32, img_out_cur: u32, layer: u32, _p0: u32, va_x: u64, va_norm: u64, va_qkv: u64, va_ao: u64, va_ff: u64, va_act: u64), align 16
+        test rdi, rdi
+        jz .fail
+        test rsi, rsi
+        jz .fail
+        test rdx, rdx
+        jz .fail
+        test ecx, ecx
+        jz .fail
+        cmp ecx, [rdi + M3Engine.max_ctx]
+        ja .fail
+        cmp r8d, ENG_MAX_IMG_TOKS
+        ja .fail
+        // Verify actual count of img_patch_id/img_low_id placeholder tokens in prompt_ids <= n_img_tokens
+        // so neither multi-image overflow nor injected special tokens can DMA past off_img_feats/off_x_img!
+        xor r10d, r10d
+        xor r11d, r11d
+        mov r12d, [rdi + M3Engine.hdr + m3k.M3kHeader.img_patch_id]
+        mov r13d, [rdi + M3Engine.hdr + m3k.M3kHeader.img_low_id]
+    .chk_itok_lp:
+        cmp r11d, ecx
+        jae .chk_itok_done
+        mov eax, [rsi + r11 * 4]
+        cmp eax, r12d
+        je .chk_itok_inc
+        cmp eax, r13d
+        jne .chk_itok_nx
+    .chk_itok_inc:
+        inc r10d
+    .chk_itok_nx:
+        inc r11d
+        jmp .chk_itok_lp
+    .chk_itok_done:
+        cmp r10d, r8d
+        ja .fail
         mov rbx, rdi
         mov [rsp + frame.pids], rsi
         mov [rsp + frame.mkvp], rdx
@@ -3538,13 +3609,32 @@ m3_engine_prefill:
         test rax, rax
         jz .fail
 
-        // Upload max_kv_pos[pos0 .. pos0+m_cur-1] -> off_max_kv
+        // Clamp max_kv_pos[pos0 .. pos0+m_cur-1] to <= (pos0 + m_cur - 1) so attn_gqa NEVER reads
+        // uncomputed future KV slots even if a vision span crosses a chunk boundary, then upload -> off_max_kv
+        mov r14, [rbx + M3Engine.bo_io + gt.GpuSlab.cpu_va]
+        add r14, ENG_STG_OFF + 33554432 // upper staging half (safe from _eng_dma_upload into ENG_STG_OFF+0)
+        mov r8, [rsp + frame.mkvp]
+        lea r8, [r8 + r13 * 4]
+        mov r9d, [rsp + frame.m_cur]
+        lea r10d, [r13d + r9d - 1]      // chunk_end = pos0 + m_cur - 1
+        xor r15d, r15d
+    .mkvp_clp:
+        cmp r15d, r9d
+        jae .mkvp_up
+        mov eax, [r8 + r15 * 4]
+        cmp eax, r10d
+        jbe .mkvp_st
+        mov eax, r10d
+    .mkvp_st:
+        mov [r14 + r15 * 4], eax
+        inc r15d
+        jmp .mkvp_clp
+    .mkvp_up:
         mov rdi, rbx
         mov rsi, [rbx + M3Engine.bo_scratch + gt.GpuSlab.gpu_va]
         add rsi, [rbx + M3Engine.off_max_kv]
-        mov rdx, [rsp + frame.mkvp]
-        lea rdx, [rdx + r13 * 4]
-        mov ecx, [rsp + frame.m_cur]
+        mov rdx, r14
+        mov ecx, r9d
         shl rcx, 2
         call _eng_dma_upload
         test rax, rax
@@ -3572,12 +3662,14 @@ m3_engine_prefill:
         cmp edx, [rbx + M3Engine.hdr + m3k.M3kHeader.img_low_id]
         jne .sp_nx
     .do_splice:
+        mov eax, [rsp + frame.img_cur]
+        cmp eax, [rsp + frame.nimg]
+        jae .fail
         mov ecx, [rbx + M3Engine.hdr + m3k.M3kHeader.llm_hidden]
         shl rcx, 2                      // 1 row bytes
         mov rsi, r15
         imul rsi, rcx
         add rsi, [rsp + frame.va_x]
-        mov eax, [rsp + frame.img_cur]
         imul rdx, rax, 1
         imul rdx, rcx
         add rdx, [rbx + M3Engine.bo_scratch + gt.GpuSlab.gpu_va]
@@ -3942,12 +4034,14 @@ m3_engine_prefill:
         cmp edx, [rbx + M3Engine.hdr + m3k.M3kHeader.img_low_id]
         jne .gsave_nx
     .do_gsave:
+        mov eax, [rsp + frame.img_out_cur]
+        cmp eax, [rsp + frame.nimg]
+        jae .fail
         mov ecx, [rbx + M3Engine.hdr + m3k.M3kHeader.llm_hidden]
         shl rcx, 2
         mov rdx, r15
         imul rdx, rcx
         add rdx, [rsp + frame.va_x]
-        mov eax, [rsp + frame.img_out_cur]
         imul rsi, rax, 1
         imul rsi, rcx
         add rsi, [rbx + M3Engine.bo_scratch + gt.GpuSlab.gpu_va]

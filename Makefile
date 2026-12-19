@@ -14,7 +14,7 @@ all: dirs tools server
 
 server: $(BUILD_DIR)/molmo3_server
 
-$(BUILD_DIR)/molmo3_server: src/molmo3_server.asm src/engine.asm src/gpu_dispatch.asm src/tokenizer.asm src/image_prep.asm src/jpeg.asm src/m3k_format.asm src/shaders/matmul.asm src/shaders/ops.asm src/shaders/attn.asm sapphire.toml | dirs
+$(BUILD_DIR)/molmo3_server: src/molmo3_server.asm src/engine.asm src/gpu_dispatch.asm src/tokenizer.asm src/image_prep.asm src/image_decode.asm src/m3k_format.asm src/shaders/matmul.asm src/shaders/ops.asm src/shaders/attn.asm sapphire.toml | dirs
 	$(call sp_build_x86,$<,$@,-g $(BUILD_DIR)/molmo3_server.defogger)
 
 tools: $(BUILD_DIR)/convert_molmo3 $(BUILD_DIR)/gen_tiny_oracle
@@ -80,9 +80,9 @@ $(BUILD_DIR)/test_tokenizer: tests/test_tokenizer.c $(BUILD_DIR)/tok_test_rt.o |
 test-tokenizer: $(BUILD_DIR)/test_tokenizer
 	@if [ -f models/molmo3-8b.m3t ]; then ./$(BUILD_DIR)/test_tokenizer models/molmo3-8b.m3t; else echo "SKIP test-tokenizer (no models/molmo3-8b.m3t)"; fi
 
-$(BUILD_DIR)/img_test_rt.o: tests/img_test_rt.asm src/image_prep.asm src/jpeg.asm | dirs
+$(BUILD_DIR)/img_test_rt.o: tests/img_test_rt.asm src/image_prep.asm src/image_decode.asm sapphire.toml | dirs
 	$(SAPPHIRE) check --target sysv_x64 --emit obj --contracts -S $(STD_DIR) $<
-	$(SAPPHIRE) build --target sysv_x64 --emit obj --opt $(SAPPHIRE_OPT) -S $(STD_DIR) $< -o $@
+	$(SAPPHIRE) build --target sysv_x64 --emit obj --opt $(SAPPHIRE_OPT) --prune -S $(STD_DIR) $< -o $@
 
 $(BUILD_DIR)/test_image_prep: tests/test_image_prep.c $(BUILD_DIR)/img_test_rt.o | dirs
 	$(CC) $(CFLAGS) tests/test_image_prep.c $(BUILD_DIR)/img_test_rt.o -o $@ -lm

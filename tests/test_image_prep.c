@@ -1,6 +1,8 @@
-// tests/test_image_prep.c — Exact Parity Verification of Bare-Metal Molmo3 Image Pipeline
+// tests/test_image_prep.c — Exact Parity Verification of Bare-Metal Molmo3 Image Pipeline & Multi-Format std/image/ Decoders
 // Tests select_tiling, image_layout, patchify, SigLIP norm, token_pooling, patch_pos_ids,
-// and image token emission across 8 aspect ratios against exact processing_molmo3.py math!
+// image token emission, pixel grounding projection, and native Sapphire std/image/ decoding across
+// PNG (8/16-bit), JPEG (baseline 4:2:0/4:4:4/gray + progressive SOF2), WebP (lossy + lossless),
+// BMP, GIF, TIFF, PPM, TGA, plus corrupt-input rejection.
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -28,6 +30,8 @@ typedef struct { uint64_t a, b; } U64Pair;
 extern U64Pair k_m3_select_tiling(uint32_t h, uint32_t w, uint32_t max_crops);
 extern int64_t k_m3_preprocess_rgba(const M3PrepParams *p);
 extern int64_t k_m3_emit_image_tokens(const M3ImageLayout *l, const uint32_t *sp, uint32_t *out, uint64_t cap);
+extern U64Pair k_img_decode_rgba(const uint8_t *src, uint64_t src_len, uint8_t *dst_rgba, uint64_t dst_cap,
+                                 uint8_t *scratch, uint64_t scratch_cap);
 
 // Independent reference select_tiling matching processing_molmo3.py line 154
 static void ref_select_tiling(int h, int w, int max_crops, uint32_t *out_ti, uint32_t *out_tj) {
@@ -61,32 +65,30 @@ static void ref_select_tiling(int h, int w, int max_crops, uint32_t *out_ti, uin
     *out_tj = (uint32_t)tj_list[best];
 }
 
-typedef struct { uint32_t width, height, ncomp, _pad; } JpgInfo;
-extern int64_t k_jpg_decode(const uint8_t *src, uint64_t len, uint8_t *dst_rgba, uint64_t cap,
-                            JpgInfo *info, void *ctx_5824);
-
 typedef struct { int64_t x, y; } PointXY;
 extern PointXY k_m3_point_to_pixels(const M3ImageLayout *lay, uint32_t w, uint32_t h, uint32_t patch, uint32_t sub, uint32_t loc);
 
-static void test_jpeg_file(const char *path, int exp_r, int exp_g, int exp_b) {
+static void test_decode_file(const char *label, const char *path, int exp_r, int exp_g, int exp_b, int tol) {
     FILE *f = fopen(path, "rb");
     assert(f);
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
+    assert(sz > 0);
     uint8_t *buf = malloc((size_t)sz);
     assert(fread(buf, 1, (size_t)sz, f) == (size_t)sz);
     fclose(f);
+
     uint8_t *rgba = calloc(64 * 64 * 4, 1);
-    uint8_t *ctx = calloc(8192, 1);
-    JpgInfo info = {0};
-    assert(k_jpg_decode(buf, (uint64_t)sz, rgba, 64 * 64 * 4, &info, ctx) == 1);
-    assert(info.width == 32 && info.height == 32);
+    uint8_t *scr  = calloc(4 * 1024 * 1024, 1);
+    U64Pair dim = k_img_decode_rgba(buf, (uint64_t)sz, rgba, 64 * 64 * 4, scr, 4 * 1024 * 1024);
+    assert(dim.a == 32 && dim.b == 32);
     uint8_t *p = rgba + (16 * 32 + 16) * 4;
-    printf("PASS JPEG %s (%ux%u, c=%u): px=(%u,%u,%u) expect~(%d,%d,%d)\n",
-           path, info.width, info.height, info.ncomp, p[0], p[1], p[2], exp_r, exp_g, exp_b);
-    assert(abs((int)p[0] - exp_r) <= 4 && abs((int)p[1] - exp_g) <= 4 && abs((int)p[2] - exp_b) <= 4 && p[3] == 255);
-    free(buf); free(rgba); free(ctx);
+    printf("PASS %-12s %s (%lux%lu): px=(%u,%u,%u,%u) expect~(%d,%d,%d)\n",
+           label, path, (unsigned long)dim.a, (unsigned long)dim.b, p[0], p[1], p[2], p[3], exp_r, exp_g, exp_b);
+    assert(abs((int)p[0] - exp_r) <= tol && abs((int)p[1] - exp_g) <= tol &&
+           abs((int)p[2] - exp_b) <= tol && p[3] == 255);
+    free(buf); free(rgba); free(scr);
 }
 
 int main(void) {
@@ -110,9 +112,9 @@ int main(void) {
     for (uint32_t y = 0; y < H; y++) {
         for (uint32_t x = 0; x < W; x++) {
             uint8_t *p = rgba + (y * W + x) * 4;
-            p[0] = 255; // R -> +1.0 after SigLIP norm!
-            p[1] = 0;   // G -> -1.0 after SigLIP norm!
-            p[2] = 128; // B -> ~0.00392 after SigLIP norm!
+            p[0] = 255;
+            p[1] = 0;
+            p[2] = 128;
             p[3] = 255;
         }
     }
@@ -138,7 +140,6 @@ int main(void) {
     assert(lay.grid_h == 23 && lay.grid_w == 42);
     assert(lay.n_total_tokens == 196 + 23 * 42);
 
-    // Check SigLIP normalized pixel values + 588..639 zero padding on every crop!
     for (uint32_t c = 0; c < lay.n_crops; c++) {
         const float *p0 = pixels + (size_t)(c * 729) * 640;
         assert(fabsf(p0[0] - 1.0f) < 1e-5f);
@@ -147,16 +148,12 @@ int main(void) {
         for (int j = 588; j < 640; j++) assert(p0[j] == 0.0f);
     }
 
-    // Check global pooling corner (13, 13): only top-left patch (26*27+26 = 728) is valid, others -1!
     const int32_t *g_last = pooling + 195 * 4;
     assert(g_last[0] == 728 && g_last[1] == -1 && g_last[2] == -1 && g_last[3] == -1);
-    // Check high-res first token (0, 0): crop 1 patches (0, 1, 27, 28) + 729
     const int32_t *h_first = pooling + 196 * 4;
     assert(h_first[0] == 729 && h_first[1] == 730 && h_first[2] == 756 && h_first[3] == 757);
-    // Check patch_pos_ids for crop 1 patch 0 == (1, 0, 0)
     assert(pos_ids[729 * 3 + 0] == 1 && pos_ids[729 * 3 + 1] == 0 && pos_ids[729 * 3 + 2] == 0);
 
-    // Check image token emission count and layout
     uint32_t sp[6] = {151940, 151942, 151937, 151936, 151938, 151939};
     uint32_t toks[4096];
     int64_t ntoks = k_m3_emit_image_tokens(&lay, sp, toks, 4096);
@@ -164,10 +161,8 @@ int main(void) {
     assert(toks[0] == 151940 && toks[1] == 151942 && toks[196] == 151942 && toks[197] == 151937 && toks[198] == 151936);
     assert(toks[199 + lay.grid_w] == 151939 && toks[ntoks - 1] == 151937);
 
-    // Check Phase 2 m3_point_to_pixels against exact processing_molmo3.py math!
     PointXY p_low = k_m3_point_to_pixels(&lay, 1280, 720, 10, 0, 0);
-    assert(p_low.x == -1); // low-res token rejected!
-    // Center high-res token: gy = grid_h/2, gx = grid_w/2, sub=0, loc=5 (dx=1.5/4, dy=1.5/4)
+    assert(p_low.x == -1);
     uint32_t gy = lay.grid_h / 2, gx = lay.grid_w / 2;
     uint32_t ptok = lay.n_global_tokens + gy * lay.grid_w + gx;
     PointXY pc = k_m3_point_to_pixels(&lay, 1280, 720, ptok, 0, 5);
@@ -178,13 +173,57 @@ int main(void) {
     assert(fabs((double)pc.x - ref_x) <= 1.0 && fabs((double)pc.y - ref_y) <= 1.0);
 
     free(rgba); free(pixels); free(pooling); free(pos_ids); free(scratch);
-    if (system("magick -size 32x32 xc:'rgb(220,40,60)' -sampling-factor 4:2:0 -quality 95 build/t_420.jpg && "
-               "magick -size 32x32 xc:'rgb(30,180,240)' -sampling-factor 4:4:4 -quality 95 build/t_444.jpg && "
-               "magick -size 32x32 xc:'gray(140)' -colorspace Gray -quality 95 build/t_gray.jpg") == 0) {
-        test_jpeg_file("build/t_420.jpg", 220, 40, 60);
-        test_jpeg_file("build/t_444.jpg", 30, 180, 240);
-        test_jpeg_file("build/t_gray.jpg", 140, 140, 140);
+
+    // 3. Multi-format native Sapphire std/image/ decoder verification
+    if (system(
+        "magick -size 32x32 xc:'rgb(220,40,60)' -depth 8 PNG32:build/t_png8.png && "
+        "magick -size 32x32 xc:'rgb(60,200,90)' -depth 16 PNG48:build/t_png16.png && "
+        "magick -size 32x32 xc:'rgb(220,40,60)' -sampling-factor 4:2:0 -quality 95 build/t_420.jpg && "
+        "magick -size 32x32 xc:'rgb(30,180,240)' -sampling-factor 4:4:4 -quality 95 build/t_444.jpg && "
+        "magick -size 32x32 xc:'gray(140)' -colorspace Gray -quality 95 build/t_gray.jpg && "
+        "magick -size 32x32 xc:'rgb(240,160,30)' -interlace Plane -quality 95 build/t_prog.jpg && "
+        "magick -size 32x32 xc:'rgb(80,120,230)' -define webp:lossless=true build/t_lossless.webp && "
+        "magick -size 32x32 xc:'rgb(200,90,180)' -quality 90 build/t_lossy.webp && "
+        "magick -size 32x32 xc:'rgb(45,175,95)' BMP3:build/t_test.bmp && "
+        "magick -size 32x32 xc:'rgb(180,70,210)' build/t_test.gif && "
+        "magick -size 32x32 xc:'rgb(110,190,50)' build/t_test.ppm && "
+        "magick -size 32x32 xc:'rgb(210,110,70)' -compress None build/t_test.tiff && "
+        "magick -size 32x32 xc:'rgb(90,150,220)' build/t_test.tga"
+    ) == 0) {
+        test_decode_file("PNG8",      "build/t_png8.png",      220,  40,  60, 0);
+        test_decode_file("PNG16",     "build/t_png16.png",      60, 200,  90, 1);
+        test_decode_file("JPG-420",   "build/t_420.jpg",       220,  40,  60, 4);
+        test_decode_file("JPG-444",   "build/t_444.jpg",        30, 180, 240, 4);
+        test_decode_file("JPG-GRAY",  "build/t_gray.jpg",      140, 140, 140, 4);
+        test_decode_file("JPG-PROG",  "build/t_prog.jpg",      240, 160,  30, 4);
+        test_decode_file("WEBP-LL",   "build/t_lossless.webp",  80, 120, 230, 0);
+        test_decode_file("WEBP-VP8",  "build/t_lossy.webp",    200,  90, 180, 6);
+        test_decode_file("BMP",       "build/t_test.bmp",       45, 175,  95, 0);
+        test_decode_file("GIF",       "build/t_test.gif",      180,  70, 210, 2);
+        test_decode_file("PPM",       "build/t_test.ppm",      110, 190,  50, 0);
+        test_decode_file("TIFF",      "build/t_test.tiff",     210, 110,  70, 0);
+        test_decode_file("TGA",       "build/t_test.tga",       90, 150, 220, 0);
     }
+
+    // 4. Negative tests: corrupt/truncated/garbage inputs must cleanly return (0, 0)
+    {
+        uint8_t bad[32] = "not an image at all 1234567890!";
+        uint8_t out[64 * 64 * 4];
+        uint8_t *scr = calloc(1024 * 1024, 1);
+        U64Pair r1 = k_img_decode_rgba(bad, sizeof(bad), out, sizeof(out), scr, 1024 * 1024);
+        assert(r1.a == 0 && r1.b == 0);
+        U64Pair r2 = k_img_decode_rgba(bad, 0, out, sizeof(out), scr, 1024 * 1024);
+        assert(r2.a == 0 && r2.b == 0);
+        U64Pair r3 = k_img_decode_rgba(NULL, 16, out, sizeof(out), scr, 1024 * 1024);
+        assert(r3.a == 0 && r3.b == 0);
+        // Truncated PNG header
+        uint8_t trunc_png[12] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13};
+        U64Pair r4 = k_img_decode_rgba(trunc_png, sizeof(trunc_png), out, sizeof(out), scr, 1024 * 1024);
+        assert(r4.a == 0 && r4.b == 0);
+        printf("PASS NEGATIVE (garbage, empty, null, truncated PNG -> (0,0))\n");
+        free(scr);
+    }
+
     printf("IMAGE_PREP_PASS\n");
     return 0;
 }
