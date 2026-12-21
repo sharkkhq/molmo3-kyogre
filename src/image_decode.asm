@@ -10,7 +10,7 @@ import "std/compress/lzw.asm" as lzw
 import "std/compress/packbits.asm" as packbits
 import "std/parse/riff.asm" as riff
 import "std/parse/tiff_ifd.asm" as tif
-import "std/gfx/jpeg.asm" as gjpeg
+import "std/image/jpeg_core.asm" as gjpeg
 import "std/image/types.asm" as it
 import "std/image/pixel.asm" as px
 import "std/image/vp8.asm" as vp8

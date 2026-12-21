@@ -1,0 +1,1228 @@
+// src/compare_bridge.hydro — Comparative Image Analysis Orchestrator, JSON Formatter & PNG Artifact Bridge
+// Pure Hydro -> contract-verified Sapphire x86-64 assembly (0 bytes on import, zero libc).
+// Wraps Sapphire std/image/{metrics,geometry,scale,png} + std/fmt_float for molmo3_server.
+
+module_version 1, 0, 0
+
+import "std/fmt_float.asm" as ff
+import "std/image/types.asm" as it
+import "std/image/png.asm" as ipng
+import "std/image/scale.asm" as iscale
+import "std/image/metrics.asm" as im
+import "std/image/geometry.asm" as ig
+
+export const OK:           i64 = 0
+export const ERR_INVALID:  i64 = -1
+export const ERR_MISMATCH: i64 = -2
+export const ERR_BUFFER:   i64 = -4
+export const ERR_OVERFLOW: i64 = -5
+
+export const RESIZE_FAIL:    u32 = 0
+export const RESIZE_OVERLAP: u32 = 1
+export const RESIZE_PAD:     u32 = 2
+export const RESIZE_SCALE:   u32 = 3
+
+// Caller-owned compare options (112 bytes)
+export struct CmpOptions
+	ref_rgba:         *const u8
+	cand_rgba:        *const u8
+	ref_w:            u32
+	ref_h:            u32
+	cand_w:           u32
+	cand_h:           u32
+	roi_x:            u32
+	roi_y:            u32
+	roi_w:            u32
+	roi_h:            u32
+	ignore_rects:     *const im.Rect
+	ignore_count:     u32
+	tolerance:        u32
+	ppd:              f64
+	resize_mode:      u32
+	max_regions:      u32
+	merge_pad:        u32
+	flip_thresh:      f32
+	want_heatmap:     u32
+	want_composite:   u32
+	comp_w:           u32
+	comp_h:           u32
+	out_needs_vlm:    u32
+	out_region_count: u32
+end
+
+const assert(sizeof(CmpOptions) == 112)
+const assert(offsetof(CmpOptions, ref_rgba) == 0)
+const assert(offsetof(CmpOptions, cand_rgba) == 8)
+const assert(offsetof(CmpOptions, ref_w) == 16)
+const assert(offsetof(CmpOptions, ref_h) == 20)
+const assert(offsetof(CmpOptions, cand_w) == 24)
+const assert(offsetof(CmpOptions, cand_h) == 28)
+const assert(offsetof(CmpOptions, roi_x) == 32)
+const assert(offsetof(CmpOptions, roi_y) == 36)
+const assert(offsetof(CmpOptions, roi_w) == 40)
+const assert(offsetof(CmpOptions, roi_h) == 44)
+const assert(offsetof(CmpOptions, ignore_rects) == 48)
+const assert(offsetof(CmpOptions, ignore_count) == 56)
+const assert(offsetof(CmpOptions, tolerance) == 60)
+const assert(offsetof(CmpOptions, ppd) == 64)
+const assert(offsetof(CmpOptions, resize_mode) == 72)
+const assert(offsetof(CmpOptions, max_regions) == 76)
+const assert(offsetof(CmpOptions, merge_pad) == 80)
+const assert(offsetof(CmpOptions, flip_thresh) == 84)
+const assert(offsetof(CmpOptions, want_heatmap) == 88)
+const assert(offsetof(CmpOptions, want_composite) == 92)
+const assert(offsetof(CmpOptions, comp_w) == 96)
+const assert(offsetof(CmpOptions, comp_h) == 100)
+const assert(offsetof(CmpOptions, out_needs_vlm) == 104)
+const assert(offsetof(CmpOptions, out_region_count) == 108)
+
+// Caller-owned dynamically allocated working buffers (104 bytes)
+export struct CmpBuffers
+	work_scratch:     *u8
+	work_scratch_len: u64
+	aligned_ref:      *u8
+	aligned_cand:     *u8
+	aligned_cap:      u64
+	flip_map:         *f32
+	ssim_map:         *f32
+	heat_rgba:        *u8
+	comp_rgba:        *u8
+	comp_cap:         u64
+	regions:          *ig.DiffRegion
+	regions_cap:      u32
+	out_comp_w:       u32
+	out_comp_h:       u32
+	out_comp_mode:    u32
+	out_eval_w:       u32
+	out_eval_h:       u32
+end
+
+const assert(sizeof(CmpBuffers) == 112)
+const assert(offsetof(CmpBuffers, work_scratch) == 0)
+const assert(offsetof(CmpBuffers, work_scratch_len) == 8)
+const assert(offsetof(CmpBuffers, aligned_ref) == 16)
+const assert(offsetof(CmpBuffers, aligned_cand) == 24)
+const assert(offsetof(CmpBuffers, aligned_cap) == 32)
+const assert(offsetof(CmpBuffers, flip_map) == 40)
+const assert(offsetof(CmpBuffers, ssim_map) == 48)
+const assert(offsetof(CmpBuffers, heat_rgba) == 56)
+const assert(offsetof(CmpBuffers, comp_rgba) == 64)
+const assert(offsetof(CmpBuffers, comp_cap) == 72)
+const assert(offsetof(CmpBuffers, regions) == 80)
+const assert(offsetof(CmpBuffers, regions_cap) == 88)
+const assert(offsetof(CmpBuffers, out_comp_w) == 92)
+const assert(offsetof(CmpBuffers, out_comp_h) == 96)
+const assert(offsetof(CmpBuffers, out_comp_mode) == 100)
+const assert(offsetof(CmpBuffers, out_eval_w) == 104)
+const assert(offsetof(CmpBuffers, out_eval_h) == 108)
+
+// Full deterministic report (504 bytes)
+export struct CmpReport
+	pd:            im.PixelDiffResult
+	ss:            im.SsimResult
+	fl:            im.FlipResult
+	eg:            ig.EdgeCompareResult
+	regions_total: u32
+	size_mismatch: u32
+end
+
+const assert(sizeof(CmpReport) == 504)
+const assert(offsetof(CmpReport, pd) == 0)
+const assert(offsetof(CmpReport, ss) == 208)
+const assert(offsetof(CmpReport, fl) == 288)
+const assert(offsetof(CmpReport, eg) == 392)
+const assert(offsetof(CmpReport, regions_total) == 496)
+const assert(offsetof(CmpReport, size_mismatch) == 500)
+
+// Extra metadata for JSON serialization & prompt building (64 bytes)
+export struct CmpJsonExtra
+	vlm_ptr:       *const u8
+	vlm_len:       u64
+	heat_path_ptr: *const u8
+	heat_path_len: u64
+	comp_path_ptr: *const u8
+	comp_path_len: u64
+	dst_buf:       *u8
+	dst_cap:       u64
+end
+
+const assert(sizeof(CmpJsonExtra) == 64)
+const assert(offsetof(CmpJsonExtra, vlm_ptr) == 0)
+const assert(offsetof(CmpJsonExtra, vlm_len) == 8)
+const assert(offsetof(CmpJsonExtra, heat_path_ptr) == 16)
+const assert(offsetof(CmpJsonExtra, heat_path_len) == 24)
+const assert(offsetof(CmpJsonExtra, comp_path_ptr) == 32)
+const assert(offsetof(CmpJsonExtra, comp_path_len) == 40)
+const assert(offsetof(CmpJsonExtra, dst_buf) == 48)
+const assert(offsetof(CmpJsonExtra, dst_cap) == 56)
+
+// PNG encoding descriptor (48 bytes)
+export struct CmpPngDesc
+	rgba:        *const u8
+	dst:         *u8
+	dst_cap:     u64
+	scratch:     *u8
+	scratch_cap: u64
+	width:       u32
+	height:      u32
+end
+
+const assert(sizeof(CmpPngDesc) == 48)
+const assert(offsetof(CmpPngDesc, rgba) == 0)
+const assert(offsetof(CmpPngDesc, dst) == 8)
+const assert(offsetof(CmpPngDesc, dst_cap) == 16)
+const assert(offsetof(CmpPngDesc, scratch) == 24)
+const assert(offsetof(CmpPngDesc, scratch_cap) == 32)
+const assert(offsetof(CmpPngDesc, width) == 40)
+const assert(offsetof(CmpPngDesc, height) == 44)
+
+struct _OutBuf
+	buf: *u8
+	len: u64
+	cap: u64
+	err: u32
+end
+
+region text
+
+	// ------------------------------------------------------------------------
+	// Internal Output Buffer + RFC 8259 JSON Formatting Helpers
+	// ------------------------------------------------------------------------
+
+	function _f64_bits(x: f64): u64
+		local tmp: f64 = x
+		local p: *const u64 = (&tmp) as *const u64
+		return p.*
+	end
+
+	function _is_finite(x: f64): bool
+		local b: u64 = _f64_bits(x)
+		return (b & 0x7FF0000000000000) ~= 0x7FF0000000000000
+	end
+
+	function _w_byte(o: *_OutBuf, ch: u8)
+		if o.err ~= 0 or o.len >= o.cap then
+			o.err = 1
+			return
+		end
+		o.buf[o.len] = ch
+		o.len = o.len + 1
+	end
+
+	function _w_raw(o: *_OutBuf, s: *const u8, n: u64)
+		if o.err ~= 0 or n == 0 then
+			return
+		end
+		if n > o.cap - o.len then
+			o.err = 1
+			return
+		end
+		local i: u64 = 0
+		while i < n do
+			o.buf[o.len + i] = s[i]
+			i = i + 1
+		end
+		o.len = o.len + n
+	end
+
+	function _w_cstr(o: *_OutBuf, s: *const u8)
+		if o.err ~= 0 or s == nil then
+			return
+		end
+		local i: u64 = 0
+		while s[i] ~= 0 do
+			_w_byte(o, s[i])
+			i = i + 1
+		end
+	end
+
+	function _w_u64(o: *_OutBuf, v: u64)
+		if o.err ~= 0 then
+			return
+		end
+		if v == 0 then
+			_w_byte(o, 48)
+			return
+		end
+		local tmp: [24]u8
+		local n: u64 = 0
+		local x: u64 = v
+		while x > 0 do
+			tmp[n] = (48 + (x % 10)) as u8
+			x = x / 10
+			n = n + 1
+		end
+		while n > 0 do
+			n = n - 1
+			_w_byte(o, tmp[n])
+		end
+	end
+
+	function _w_i64(o: *_OutBuf, v: i64)
+		if v < 0 then
+			_w_byte(o, 45)
+			if v == -9223372036854775807 - 1 then
+				_w_cstr(o, "9223372036854775808")
+				return
+			end
+			_w_u64(o, (-v) as u64)
+			return
+		end
+		_w_u64(o, v as u64)
+	end
+
+	function _w_f64(o: *_OutBuf, v: f64, prec: u32)
+		if o.err ~= 0 then
+			return
+		end
+		local x: f64 = v
+		if not _is_finite(x) then
+			x = 0.0
+		end
+		// Avoid "-0.0000" cosmetic sign
+		if x > -1.0e-12 and x < 1.0e-12 then
+			x = 0.0
+		end
+		local rem: u64 = o.cap - o.len
+		if rem < 32 then
+			o.err = 1
+			return
+		end
+		local dst: *u8 = ((o.buf as u64) + o.len) as *u8
+		local written, ok = ff.write_f64_fixed(_f64_bits(x), dst, rem as usize, prec)
+		if not ok then
+			o.err = 1
+			return
+		end
+		o.len = o.len + (written as u64)
+	end
+
+	function _w_bool(o: *_OutBuf, b: bool)
+		if b then
+			_w_cstr(o, "true")
+		else
+			_w_cstr(o, "false")
+		end
+	end
+
+	function _hex_digit(v: u8): u8
+		if v < 10 then
+			return 48 + v
+		end
+		return 97 + (v - 10)
+	end
+
+	function _w_json_str(o: *_OutBuf, s: *const u8, n: u64)
+		_w_byte(o, 34)
+		local i: u64 = 0
+		while i < n do
+			local c: u8 = s[i]
+			if c == 34 then
+				_w_byte(o, 92)
+				_w_byte(o, 34)
+			elseif c == 92 then
+				_w_byte(o, 92)
+				_w_byte(o, 92)
+			elseif c == 10 then
+				_w_byte(o, 92)
+				_w_byte(o, 110)
+			elseif c == 13 then
+				_w_byte(o, 92)
+				_w_byte(o, 114)
+			elseif c == 9 then
+				_w_byte(o, 92)
+				_w_byte(o, 116)
+			elseif c < 32 then
+				_w_cstr(o, "\\u00")
+				_w_byte(o, _hex_digit((c >> 4) & 15))
+				_w_byte(o, _hex_digit(c & 15))
+			else
+				_w_byte(o, c)
+			end
+			i = i + 1
+		end
+		_w_byte(o, 34)
+	end
+
+	// ------------------------------------------------------------------------
+	// 1. Scratch Calculation (Exact Max Across All Stages)
+	// ------------------------------------------------------------------------
+
+	export function cmp_calc_scratch(width: u32, height: u32, ppd_milli: u32): u64
+		if width == 0 or height == 0 then
+			return 0
+		end
+		local s1: u64 = im.ssim_scratch_size(width, height)
+		local s2: u64 = im.flip_scratch_size(width, height, ppd_milli)
+		local s3: u64 = ig.edge_scratch_size(width, height)
+		local s4: u64 = ig.cluster_scratch_size(width, height)
+		if s1 == 0 or s2 == 0 or s3 == 0 or s4 == 0 then
+			return 0
+		end
+		local mx: u64 = s1
+		if s2 > mx then
+			mx = s2
+		end
+		if s3 > mx then
+			mx = s3
+		end
+		if s4 > mx then
+			mx = s4
+		end
+		return mx
+	end
+
+	// ------------------------------------------------------------------------
+	// 2. Dimension Reconciliation Helpers (Pad & Scale)
+	// ------------------------------------------------------------------------
+
+	function _pad_copy(src: *const u8, sw: u32, sh: u32, sstride: u64, dst: *u8, dw: u32, dh: u32)
+		// Fill dst with dark opaque slate (#181825FF), then copy src into top-left
+		local total: u64 = (dw as u64) * (dh as u64)
+		local i: u64 = 0
+		while i < total do
+			local o: u64 = i * 4
+			dst[o] = 24
+			dst[o + 1] = 24
+			dst[o + 2] = 37
+			dst[o + 3] = 255
+			i = i + 1
+		end
+		local dstride: u64 = (dw as u64) * 4
+		local y: u32 = 0
+		while y < sh and y < dh do
+			local srow: u64 = (y as u64) * sstride
+			local drow: u64 = (y as u64) * dstride
+			local copy_w: u32 = sw
+			if dw < copy_w then
+				copy_w = dw
+			end
+			local bytes: u64 = (copy_w as u64) * 4
+			local b: u64 = 0
+			while b < bytes do
+				dst[drow + b] = src[srow + b]
+				b = b + 1
+			end
+			y = y + 1
+		end
+	end
+
+	// ------------------------------------------------------------------------
+	// 3. Unified Deterministic Compare Orchestrator
+	// ------------------------------------------------------------------------
+
+	export function cmp_run(opts: *CmpOptions, bufs: *CmpBuffers, rep: *CmpReport): i64
+		if opts == nil or bufs == nil or rep == nil then
+			return ERR_INVALID
+		end
+		if opts.ref_rgba == nil or opts.cand_rgba == nil then
+			return ERR_INVALID
+		end
+		if opts.ref_w == 0 or opts.ref_h == 0 or opts.cand_w == 0 or opts.cand_h == 0 then
+			return ERR_INVALID
+		end
+
+		local mismatch: u32 = 0
+		if opts.ref_w ~= opts.cand_w or opts.ref_h ~= opts.cand_h then
+			mismatch = 1
+		end
+		rep.size_mismatch = mismatch
+
+		local eval_w: u32 = opts.ref_w
+		local eval_h: u32 = opts.ref_h
+		local eff_ref: *const u8 = opts.ref_rgba
+		local eff_cand: *const u8 = opts.cand_rgba
+		local ref_stride: u32 = 0
+		local cand_stride: u32 = 0
+
+		if mismatch ~= 0 then
+			if opts.resize_mode == RESIZE_FAIL then
+				return ERR_MISMATCH
+			elseif opts.resize_mode == RESIZE_OVERLAP then
+				if opts.cand_w < eval_w then
+					eval_w = opts.cand_w
+				end
+				if opts.cand_h < eval_h then
+					eval_h = opts.cand_h
+				end
+				ref_stride = opts.ref_w * 4
+				cand_stride = opts.cand_w * 4
+			elseif opts.resize_mode == RESIZE_PAD then
+				if opts.cand_w > eval_w then
+					eval_w = opts.cand_w
+				end
+				if opts.cand_h > eval_h then
+					eval_h = opts.cand_h
+				end
+				local need_rgba: u64 = (eval_w as u64) * (eval_h as u64) * 4
+				if bufs.aligned_ref == nil or bufs.aligned_cand == nil or bufs.aligned_cap < need_rgba then
+					return ERR_BUFFER
+				end
+				_pad_copy(opts.ref_rgba, opts.ref_w, opts.ref_h, (opts.ref_w as u64) * 4, bufs.aligned_ref, eval_w, eval_h)
+				_pad_copy(opts.cand_rgba, opts.cand_w, opts.cand_h, (opts.cand_w as u64) * 4, bufs.aligned_cand, eval_w, eval_h)
+				eff_ref = bufs.aligned_ref as *const u8
+				eff_cand = bufs.aligned_cand as *const u8
+			elseif opts.resize_mode == RESIZE_SCALE then
+				local need_rgba: u64 = (eval_w as u64) * (eval_h as u64) * 4
+				if bufs.aligned_cand == nil or bufs.aligned_cap < need_rgba then
+					return ERR_BUFFER
+				end
+				local sd: iscale.ScaleDesc
+				sd.src = opts.cand_rgba
+				sd.dst = bufs.aligned_cand
+				sd.src_w = opts.cand_w
+				sd.src_h = opts.cand_h
+				sd.src_stride = 0
+				sd.dst_w = eval_w
+				sd.dst_h = eval_h
+				sd.dst_stride = 0
+				sd.y0 = 0
+				sd.y1 = 0
+				local src_rc: i64 = iscale.resample_rgba8(&sd)
+				if src_rc ~= iscale.OK then
+					return ERR_INVALID
+				end
+				eff_cand = bufs.aligned_cand as *const u8
+			else
+				return ERR_INVALID
+			end
+		end
+
+		bufs.out_eval_w = eval_w
+		bufs.out_eval_h = eval_h
+
+		// Populate shared 64-byte CompareDesc / GeomCompareDesc
+		local md: im.CompareDesc
+		md.ref_rgba = eff_ref
+		md.cand_rgba = eff_cand
+		md.width = eval_w
+		md.height = eval_h
+		md.ref_stride = ref_stride
+		md.cand_stride = cand_stride
+		md.roi_x = opts.roi_x
+		md.roi_y = opts.roi_y
+		md.roi_w = opts.roi_w
+		md.roi_h = opts.roi_h
+		md.ignore_rects = opts.ignore_rects
+		md.ignore_count = opts.ignore_count
+		md.tolerance = opts.tolerance
+
+		local gd: ig.GeomCompareDesc
+		gd.ref_rgba = eff_ref
+		gd.cand_rgba = eff_cand
+		gd.width = eval_w
+		gd.height = eval_h
+		gd.ref_stride = ref_stride
+		gd.cand_stride = cand_stride
+		gd.roi_x = opts.roi_x
+		gd.roi_y = opts.roi_y
+		gd.roi_w = opts.roi_w
+		gd.roi_h = opts.roi_h
+		gd.ignore_rects = opts.ignore_rects as *const ig.GeomRect
+		gd.ignore_count = opts.ignore_count
+		gd.tolerance = opts.tolerance
+
+		// Stage 1: Exact Pixel Difference
+		local rc: i64 = im.pixel_diff(&md, &rep.pd)
+		if rc ~= im.OK then
+			return rc
+		end
+
+		// Stage 2: Structural Similarity (SSIM)
+		local wk: im.MetricWork
+		wk.scratch = bufs.work_scratch
+		wk.scratch_len = bufs.work_scratch_len
+		wk.out_map_f32 = bufs.ssim_map
+		wk.param_f64 = 0.0
+		rc = im.ssim(&md, &wk, &rep.ss)
+		if rc ~= im.OK then
+			return rc
+		end
+
+		// Stage 3: Perceptual NVIDIA LDR-FLIP
+		wk.out_map_f32 = bufs.flip_map
+		wk.param_f64 = opts.ppd
+		rc = im.flip_ldr(&md, &wk, &rep.fl)
+		if rc ~= im.OK then
+			return rc
+		end
+
+		// Stage 4: Edge, Alignment, Spacing & Clipping Analysis
+		rc = ig.edge_compare(&gd, bufs.work_scratch, bufs.work_scratch_len, &rep.eg)
+		if rc ~= ig.OK then
+			return rc
+		end
+
+		// Stage 5: Connected-Component Diff Region Clustering + Local Shift Estimation
+		local reg_cap: u32 = opts.max_regions
+		if reg_cap == 0 then
+			reg_cap = 16
+		end
+		if reg_cap > bufs.regions_cap then
+			reg_cap = bufs.regions_cap
+		end
+		local cw: ig.ClusterWork
+		cw.scratch = bufs.work_scratch
+		cw.scratch_len = bufs.work_scratch_len
+		cw.flip_map_f32 = bufs.flip_map as *const f32
+		cw.ssim_map_f32 = bufs.ssim_map as *const f32
+		cw.out_regions = bufs.regions
+		cw.out_cap = reg_cap
+		cw.merge_pad = opts.merge_pad
+		cw.thresh_f32 = opts.flip_thresh
+		cw.max_shift = 24
+		cw.total_found = 0
+		cw._pad = 0
+
+		local nreg: i64 = ig.cluster_regions(&gd, &cw)
+		if nreg < 0 then
+			return nreg
+		end
+		opts.out_region_count = nreg as u32
+		rep.regions_total = cw.total_found
+
+		// Decide whether vlm="auto" should wake the GPU (0 B VRAM fast-pass when clean!)
+		local needs_vlm: u32 = 0
+		if rep.pd.exact_match == 0 then
+			if rep.fl.p95 >= 0.08 or rep.ss.min_val < 0.96 or rep.eg.border_clip_mask ~= 0 or nreg > 0 or rep.pd.changed_gt_tol > 0 then
+				needs_vlm = 1
+			end
+		end
+		opts.out_needs_vlm = needs_vlm
+
+		// Optional Magma FLIP Heatmap RGBA8
+		local have_heat: bool = false
+		if (opts.want_heatmap ~= 0 or opts.want_composite ~= 0) and bufs.heat_rgba ~= nil and bufs.flip_map ~= nil then
+			rc = im.flip_to_magma_rgba8(bufs.flip_map as *const f32, eval_w, eval_h, bufs.heat_rgba)
+			if rc ~= im.OK then
+				return rc
+			end
+			have_heat = true
+		end
+
+		// Optional In-Memory Annotated Comparison Composite (for Molmo3 VLM and/or PNG export)
+		// Note: overlap mode uses strided slices, so normalize into tight RGBA8 if needed
+		if opts.want_composite ~= 0 and bufs.comp_rgba ~= nil then
+			local comp_ref: *const u8 = eff_ref
+			local comp_cand: *const u8 = eff_cand
+			if ref_stride ~= 0 and bufs.aligned_ref ~= nil and bufs.aligned_cand ~= nil then
+				local need_rgba: u64 = (eval_w as u64) * (eval_h as u64) * 4
+				if bufs.aligned_cap >= need_rgba then
+					_pad_copy(eff_ref, eval_w, eval_h, ref_stride as u64, bufs.aligned_ref, eval_w, eval_h)
+					_pad_copy(eff_cand, eval_w, eval_h, cand_stride as u64, bufs.aligned_cand, eval_w, eval_h)
+					comp_ref = bufs.aligned_ref as *const u8
+					comp_cand = bufs.aligned_cand as *const u8
+				end
+			end
+
+			local cw_out: u32 = opts.comp_w
+			local ch_out: u32 = opts.comp_h
+			// Default to aspect-preserving 2-panel side-by-side [LEFT: Reference | RIGHT: Candidate+Boxes]
+			// fitting cleanly within 1280x480 (max 2,457,600 bytes) without stretching aspect ratio!
+			local cmode: u32 = 1
+			if cw_out == 0 or ch_out == 0 then
+				local pw: u32 = eval_w
+				local ph: u32 = eval_h
+				if pw > 640 then
+					ph = (((ph as u64) * 640) / (pw as u64)) as u32
+					pw = 640
+				end
+				if ph > 480 then
+					pw = (((pw as u64) * 480) / (ph as u64)) as u32
+					ph = 480
+				end
+				if pw < 32 then
+					pw = 32
+				end
+				if ph < 32 then
+					ph = 32
+				end
+				cw_out = pw * 2
+				ch_out = ph
+			end
+			// Auto-select zoomed mode (mode=2) if worst diff region is tiny (< 5% of frame) and isolated (1 region)
+			if nreg == 1 and bufs.regions ~= nil and bufs.regions_cap >= 1 then
+				local frame_area: u64 = (eval_w as u64) * (eval_h as u64)
+				local r0_area: u64 = bufs.regions[0].area_px
+				if frame_area > 0 and (r0_area * 100) < (frame_area * 5) and eval_w >= 256 and eval_h >= 256 then
+					cmode = 2
+					if opts.comp_w == 0 then
+						cw_out = 960
+						ch_out = 480
+					end
+				end
+			end
+
+			local need_comp: u64 = (cw_out as u64) * (ch_out as u64) * 4
+			if bufs.comp_cap > 0 and need_comp > bufs.comp_cap then
+				return ERR_BUFFER
+			end
+
+			local cd: ig.CompositeDesc
+			cd.ref_rgba = comp_ref
+			cd.cand_rgba = comp_cand
+			if have_heat then
+				cd.heat_rgba = bufs.heat_rgba as *const u8
+			else
+				cd.heat_rgba = nil
+			end
+			cd.regions = bufs.regions as *const ig.DiffRegion
+			cd.dst_rgba = bufs.comp_rgba
+			cd.src_w = eval_w
+			cd.src_h = eval_h
+			cd.dst_w = cw_out
+			cd.dst_h = ch_out
+			cd.region_count = nreg as u32
+			cd.mode = cmode
+			rc = ig.build_composite_rgba8(&cd)
+			if rc ~= ig.OK then
+				return rc
+			end
+			bufs.out_comp_w = cw_out
+			bufs.out_comp_h = ch_out
+			bufs.out_comp_mode = cmode
+		end
+		return OK
+	end
+
+	// ------------------------------------------------------------------------
+	// 4. Grounded VLM Prompt Builder (Feeds Exact Metrics + Region BBoxes to Molmo3)
+	// ------------------------------------------------------------------------
+
+	export function cmp_build_vlm_prompt(opts: *const CmpOptions, rep: *const CmpReport, bufs: *const CmpBuffers, extra: *const CmpJsonExtra): u64
+		if opts == nil or rep == nil or bufs == nil or extra == nil or extra.dst_buf == nil then
+			return 0
+		end
+		local o: _OutBuf
+		o.buf = extra.dst_buf
+		o.len = 0
+		o.cap = extra.dst_cap
+		o.err = 0
+
+		if bufs.out_comp_mode == 2 then
+			_w_cstr(&o, "This side-by-side image shows TWO zoomed crops of the SAME UI area: LEFT is BEFORE (Reference) and RIGHT is AFTER (Candidate) around Region #1.\n")
+		else
+			_w_cstr(&o, "This side-by-side image shows TWO full screenshots of the SAME UI placed next to each other: the LEFT half is BEFORE (Reference) and the RIGHT half is AFTER (Candidate). Colored numbered boxes (#1, #2, ...) highlight the exact areas that changed between LEFT and RIGHT.\n")
+		end
+
+		_w_cstr(&o, "Deterministic metrics: ")
+		_w_cstr(&o, "changed=")
+		if rep.pd.total_pixels > 0 then
+			_w_f64(&o, (rep.pd.changed_pixels as f64) * 100.0 / (rep.pd.total_pixels as f64), 2)
+		else
+			_w_cstr(&o, "0.00")
+		end
+		_w_cstr(&o, "%, PSNR=")
+		_w_f64(&o, rep.pd.psnr_db, 2)
+		_w_cstr(&o, "dB, SSIM=")
+		_w_f64(&o, rep.ss.mean, 4)
+		_w_cstr(&o, " (min=")
+		_w_f64(&o, rep.ss.min_val, 3)
+		_w_cstr(&o, "), FLIP_mean=")
+		_w_f64(&o, rep.fl.mean, 4)
+		_w_cstr(&o, " (p95=")
+		_w_f64(&o, rep.fl.p95, 3)
+		_w_cstr(&o, "), Edge_IoU=")
+		_w_f64(&o, rep.eg.edge_iou, 3)
+		_w_cstr(&o, ", Chamfer=")
+		_w_f64(&o, rep.eg.chamfer_mean_px, 2)
+		_w_cstr(&o, "px, border_clip_mask=")
+		_w_u64(&o, rep.eg.border_clip_mask as u64)
+		_w_cstr(&o, ".\n")
+
+		local nreg: u32 = opts.out_region_count
+		if nreg > bufs.regions_cap then
+			nreg = bufs.regions_cap
+		end
+		if nreg > 6 then
+			nreg = 6
+		end
+		if nreg > 0 and bufs.regions ~= nil then
+			_w_cstr(&o, "Top diff regions:\n")
+			local i: u32 = 0
+			while i < nreg do
+				local r: *const ig.DiffRegion = &bufs.regions[i as u64]
+				_w_cstr(&o, "  #")
+				_w_u64(&o, r.id as u64)
+				_w_cstr(&o, " box=(")
+				_w_u64(&o, r.x as u64)
+				_w_byte(&o, 44)
+				_w_u64(&o, r.y as u64)
+				_w_byte(&o, 32)
+				_w_u64(&o, r.w as u64)
+				_w_byte(&o, 120)
+				_w_u64(&o, r.h as u64)
+				_w_cstr(&o, ") flip_p95=")
+				_w_f64(&o, r.flip_p95, 3)
+				_w_cstr(&o, " ssim_min=")
+				_w_f64(&o, r.ssim_min, 3)
+				_w_cstr(&o, " shift=(")
+				_w_i64(&o, r.shift_dx as i64)
+				_w_byte(&o, 44)
+				_w_i64(&o, r.shift_dy as i64)
+				_w_cstr(&o, ")px clip_mask=")
+				_w_u64(&o, r.clipped_edges as u64)
+				_w_byte(&o, 10)
+				i = i + 1
+			end
+		end
+
+		if extra.vlm_ptr ~= nil and extra.vlm_len > 0 then
+			_w_cstr(&o, "User question: ")
+			_w_raw(&o, extra.vlm_ptr, extra.vlm_len)
+			_w_byte(&o, 10)
+		else
+			_w_cstr(&o, "Explain semantically what changed between Reference and Candidate in each numbered region (text, layout shift, clipping, color/contrast, missing or added elements) and give concrete, actionable fixes.\n")
+		end
+		return o.len
+	end
+
+	// ------------------------------------------------------------------------
+	// 5. Full RFC 8259 JSON Report Formatter for `compare`
+	// ------------------------------------------------------------------------
+
+	export function cmp_write_json(opts: *const CmpOptions, rep: *const CmpReport, bufs: *const CmpBuffers, extra: *const CmpJsonExtra): i64
+		if opts == nil or rep == nil or bufs == nil or extra == nil or extra.dst_buf == nil then
+			return ERR_INVALID
+		end
+		local o: _OutBuf
+		o.buf = extra.dst_buf
+		o.len = 0
+		o.cap = extra.dst_cap
+		o.err = 0
+
+		local is_pass: bool = (rep.pd.exact_match ~= 0) or (opts.out_needs_vlm == 0 and rep.pd.changed_gt_tol == 0)
+		_w_cstr(&o, "{\"verdict\":")
+		if is_pass then
+			_w_cstr(&o, "\"pass\"")
+		else
+			_w_cstr(&o, "\"diff\"")
+		end
+		_w_cstr(&o, ",\"exact_match\":")
+		_w_bool(&o, rep.pd.exact_match ~= 0)
+
+		// dimensions
+		_w_cstr(&o, ",\"dimensions\":{\"ref\":[")
+		_w_u64(&o, opts.ref_w as u64)
+		_w_byte(&o, 44)
+		_w_u64(&o, opts.ref_h as u64)
+		_w_cstr(&o, "],\"cand\":[")
+		_w_u64(&o, opts.cand_w as u64)
+		_w_byte(&o, 44)
+		_w_u64(&o, opts.cand_h as u64)
+		_w_cstr(&o, "],\"evaluated\":[")
+		_w_u64(&o, bufs.out_eval_w as u64)
+		_w_byte(&o, 44)
+		_w_u64(&o, bufs.out_eval_h as u64)
+		_w_cstr(&o, "],\"size_mismatch\":")
+		_w_bool(&o, rep.size_mismatch ~= 0)
+		_w_byte(&o, 125)
+
+		// pixel_diff
+		local changed_pct: f64 = 0.0
+		if rep.pd.total_pixels > 0 then
+			changed_pct = (rep.pd.changed_pixels as f64) * 100.0 / (rep.pd.total_pixels as f64)
+		end
+		_w_cstr(&o, ",\"pixel_diff\":{\"total_pixels\":")
+		_w_u64(&o, rep.pd.total_pixels)
+		_w_cstr(&o, ",\"changed_pixels\":")
+		_w_u64(&o, rep.pd.changed_pixels)
+		_w_cstr(&o, ",\"changed_pct\":")
+		_w_f64(&o, changed_pct, 4)
+		_w_cstr(&o, ",\"changed_gt_tol\":")
+		_w_u64(&o, rep.pd.changed_gt_tol)
+		_w_cstr(&o, ",\"mae_rgb\":")
+		_w_f64(&o, rep.pd.mae_rgb, 6)
+		_w_cstr(&o, ",\"rmse_rgb\":")
+		_w_f64(&o, rep.pd.rmse_rgb, 6)
+		_w_cstr(&o, ",\"psnr_db\":")
+		_w_f64(&o, rep.pd.psnr_db, 4)
+		_w_cstr(&o, ",\"mae_channels\":[")
+		_w_f64(&o, rep.pd.mae_r, 6)
+		_w_byte(&o, 44)
+		_w_f64(&o, rep.pd.mae_g, 6)
+		_w_byte(&o, 44)
+		_w_f64(&o, rep.pd.mae_b, 6)
+		_w_byte(&o, 44)
+		_w_f64(&o, rep.pd.mae_a, 6)
+		_w_cstr(&o, "],\"bias_channels\":[")
+		_w_f64(&o, rep.pd.bias_r, 6)
+		_w_byte(&o, 44)
+		_w_f64(&o, rep.pd.bias_g, 6)
+		_w_byte(&o, 44)
+		_w_f64(&o, rep.pd.bias_b, 6)
+		_w_byte(&o, 44)
+		_w_f64(&o, rep.pd.bias_a, 6)
+		_w_cstr(&o, "],\"max_abs_diff\":")
+		_w_u64(&o, rep.pd.max_abs_diff as u64)
+		_w_cstr(&o, ",\"max_diff_xy\":[")
+		_w_u64(&o, rep.pd.max_diff_x as u64)
+		_w_byte(&o, 44)
+		_w_u64(&o, rep.pd.max_diff_y as u64)
+		_w_cstr(&o, "],\"histogram\":{\"0\":")
+		_w_u64(&o, rep.pd.hist0)
+		_w_cstr(&o, ",\"1_2\":")
+		_w_u64(&o, rep.pd.hist1_2)
+		_w_cstr(&o, ",\"3_8\":")
+		_w_u64(&o, rep.pd.hist3_8)
+		_w_cstr(&o, ",\"9_32\":")
+		_w_u64(&o, rep.pd.hist9_32)
+		_w_cstr(&o, ",\"33_255\":")
+		_w_u64(&o, rep.pd.hist33_255)
+		_w_cstr(&o, "},\"tonal_clip\":{\"dark_ref\":")
+		_w_u64(&o, rep.pd.tonal_dark_ref)
+		_w_cstr(&o, ",\"dark_cand\":")
+		_w_u64(&o, rep.pd.tonal_dark_cand)
+		_w_cstr(&o, ",\"bright_ref\":")
+		_w_u64(&o, rep.pd.tonal_bright_ref)
+		_w_cstr(&o, ",\"bright_cand\":")
+		_w_u64(&o, rep.pd.tonal_bright_cand)
+		_w_cstr(&o, "}}")
+
+		// ssim
+		_w_cstr(&o, ",\"ssim\":{\"mean\":")
+		_w_f64(&o, rep.ss.mean, 6)
+		_w_cstr(&o, ",\"min\":")
+		_w_f64(&o, rep.ss.min_val, 6)
+		_w_cstr(&o, ",\"p01\":")
+		_w_f64(&o, rep.ss.p01, 6)
+		_w_cstr(&o, ",\"p05\":")
+		_w_f64(&o, rep.ss.p05, 6)
+		_w_cstr(&o, ",\"dssim\":")
+		_w_f64(&o, rep.ss.dssim, 6)
+		_w_cstr(&o, ",\"luminance\":")
+		_w_f64(&o, rep.ss.luminance, 6)
+		_w_cstr(&o, ",\"contrast\":")
+		_w_f64(&o, rep.ss.contrast, 6)
+		_w_cstr(&o, ",\"structure\":")
+		_w_f64(&o, rep.ss.structure, 6)
+		_w_cstr(&o, ",\"min_xy\":[")
+		_w_u64(&o, rep.ss.min_x as u64)
+		_w_byte(&o, 44)
+		_w_u64(&o, rep.ss.min_y as u64)
+		_w_cstr(&o, "]}")
+
+		// flip
+		_w_cstr(&o, ",\"flip\":{\"mean\":")
+		_w_f64(&o, rep.fl.mean, 6)
+		_w_cstr(&o, ",\"weighted_median\":")
+		_w_f64(&o, rep.fl.weighted_median, 6)
+		_w_cstr(&o, ",\"p25\":")
+		_w_f64(&o, rep.fl.p25, 6)
+		_w_cstr(&o, ",\"p75\":")
+		_w_f64(&o, rep.fl.p75, 6)
+		_w_cstr(&o, ",\"p95\":")
+		_w_f64(&o, rep.fl.p95, 6)
+		_w_cstr(&o, ",\"p99\":")
+		_w_f64(&o, rep.fl.p99, 6)
+		_w_cstr(&o, ",\"max\":")
+		_w_f64(&o, rep.fl.max_val, 6)
+		_w_cstr(&o, ",\"pct_above_01\":")
+		_w_f64(&o, rep.fl.pct_above_01, 4)
+		_w_cstr(&o, ",\"pct_above_03\":")
+		_w_f64(&o, rep.fl.pct_above_03, 4)
+		_w_cstr(&o, ",\"pct_above_05\":")
+		_w_f64(&o, rep.fl.pct_above_05, 4)
+		_w_cstr(&o, ",\"max_xy\":[")
+		_w_u64(&o, rep.fl.max_x as u64)
+		_w_byte(&o, 44)
+		_w_u64(&o, rep.fl.max_y as u64)
+		_w_cstr(&o, "],\"ppd\":")
+		_w_f64(&o, rep.fl.ppd_used, 3)
+		_w_byte(&o, 125)
+
+		// edges
+		_w_cstr(&o, ",\"edges\":{\"iou\":")
+		_w_f64(&o, rep.eg.edge_iou, 6)
+		_w_cstr(&o, ",\"precision\":")
+		_w_f64(&o, rep.eg.edge_precision, 6)
+		_w_cstr(&o, ",\"recall\":")
+		_w_f64(&o, rep.eg.edge_recall, 6)
+		_w_cstr(&o, ",\"chamfer_mean_px\":")
+		_w_f64(&o, rep.eg.chamfer_mean_px, 4)
+		_w_cstr(&o, ",\"chamfer_max_px\":")
+		_w_f64(&o, rep.eg.chamfer_max_px, 4)
+		_w_cstr(&o, ",\"mean_h_drift_px\":")
+		_w_f64(&o, rep.eg.mean_h_drift_px, 4)
+		_w_cstr(&o, ",\"mean_v_drift_px\":")
+		_w_f64(&o, rep.eg.mean_v_drift_px, 4)
+		_w_cstr(&o, ",\"max_gap_delta_px\":")
+		_w_f64(&o, rep.eg.max_gap_delta_px, 4)
+		_w_cstr(&o, ",\"h_lines\":[")
+		_w_u64(&o, rep.eg.h_lines_ref as u64)
+		_w_byte(&o, 44)
+		_w_u64(&o, rep.eg.h_lines_cand as u64)
+		_w_cstr(&o, "],\"v_lines\":[")
+		_w_u64(&o, rep.eg.v_lines_ref as u64)
+		_w_byte(&o, 44)
+		_w_u64(&o, rep.eg.v_lines_cand as u64)
+		_w_cstr(&o, "],\"border_clip_mask\":")
+		_w_u64(&o, rep.eg.border_clip_mask as u64)
+		_w_cstr(&o, ",\"truncation_hits\":")
+		_w_u64(&o, rep.eg.truncation_hits as u64)
+		_w_byte(&o, 125)
+
+		// regions[]
+		_w_cstr(&o, ",\"regions\":[")
+		local i: u32 = 0
+		while i < opts.out_region_count and bufs.regions ~= nil do
+			if i > 0 then
+				_w_byte(&o, 44)
+			end
+			local r: *const ig.DiffRegion = &bufs.regions[i as u64]
+			_w_cstr(&o, "{\"id\":")
+			_w_u64(&o, r.id as u64)
+			_w_cstr(&o, ",\"x\":")
+			_w_u64(&o, r.x as u64)
+			_w_cstr(&o, ",\"y\":")
+			_w_u64(&o, r.y as u64)
+			_w_cstr(&o, ",\"w\":")
+			_w_u64(&o, r.w as u64)
+			_w_cstr(&o, ",\"h\":")
+			_w_u64(&o, r.h as u64)
+			_w_cstr(&o, ",\"area_px\":")
+			_w_u64(&o, r.area_px)
+			_w_cstr(&o, ",\"changed_px\":")
+			_w_u64(&o, r.changed_px)
+			_w_cstr(&o, ",\"flip_mean\":")
+			_w_f64(&o, r.flip_mean, 6)
+			_w_cstr(&o, ",\"flip_p95\":")
+			_w_f64(&o, r.flip_p95, 6)
+			_w_cstr(&o, ",\"ssim_min\":")
+			_w_f64(&o, r.ssim_min, 6)
+			_w_cstr(&o, ",\"shift_dx\":")
+			_w_i64(&o, r.shift_dx as i64)
+			_w_cstr(&o, ",\"shift_dy\":")
+			_w_i64(&o, r.shift_dy as i64)
+			_w_cstr(&o, ",\"clipped_edges\":")
+			_w_u64(&o, r.clipped_edges as u64)
+			_w_byte(&o, 125)
+			i = i + 1
+		end
+		_w_cstr(&o, "],\"regions_total\":")
+		_w_u64(&o, rep.regions_total as u64)
+
+		// vlm_ran + vlm_analysis
+		local vlm_ran: bool = extra.vlm_ptr ~= nil
+		_w_cstr(&o, ",\"vlm_ran\":")
+		_w_bool(&o, vlm_ran)
+		_w_cstr(&o, ",\"vlm_analysis\":")
+		if vlm_ran then
+			_w_json_str(&o, extra.vlm_ptr, extra.vlm_len)
+		else
+			_w_cstr(&o, "null")
+		end
+
+		// artifacts
+		_w_cstr(&o, ",\"artifacts\":{\"heatmap\":")
+		if extra.heat_path_ptr ~= nil and extra.heat_path_len > 0 then
+			_w_json_str(&o, extra.heat_path_ptr, extra.heat_path_len)
+		else
+			_w_cstr(&o, "null")
+		end
+		_w_cstr(&o, ",\"composite\":")
+		if extra.comp_path_ptr ~= nil and extra.comp_path_len > 0 then
+			_w_json_str(&o, extra.comp_path_ptr, extra.comp_path_len)
+		else
+			_w_cstr(&o, "null")
+		end
+		_w_cstr(&o, "}}")
+
+		if o.err ~= 0 then
+			return ERR_BUFFER
+		end
+		return o.len as i64
+	end
+
+	// ------------------------------------------------------------------------
+	// 6. Single-Image Deterministic Analysis + JSON Formatter (`analyze`)
+	// ------------------------------------------------------------------------
+
+	export function cmp_analyze_json(desc: *const ig.GeomCompareDesc, scratch: *u8, scratch_len: u64, extra: *const CmpJsonExtra): i64
+		if desc == nil or extra == nil or extra.dst_buf == nil then
+			return ERR_INVALID
+		end
+		local sr: ig.SingleGeomResult
+		local rc: i64 = ig.edge_analyze_single(desc, scratch, scratch_len, &sr)
+		if rc ~= ig.OK then
+			return rc
+		end
+
+		local o: _OutBuf
+		o.buf = extra.dst_buf
+		o.len = 0
+		o.cap = extra.dst_cap
+		o.err = 0
+
+		_w_cstr(&o, "{\"width\":")
+		_w_u64(&o, desc.width as u64)
+		_w_cstr(&o, ",\"height\":")
+		_w_u64(&o, desc.height as u64)
+		_w_cstr(&o, ",\"edge_density\":")
+		_w_f64(&o, sr.edge_density, 6)
+		_w_cstr(&o, ",\"edge_px\":")
+		_w_u64(&o, sr.edge_px)
+		_w_cstr(&o, ",\"luma\":{\"mean\":")
+		_w_f64(&o, sr.mean_luma, 4)
+		_w_cstr(&o, ",\"min\":")
+		_w_f64(&o, sr.min_luma, 4)
+		_w_cstr(&o, ",\"max\":")
+		_w_f64(&o, sr.max_luma, 4)
+		_w_cstr(&o, ",\"contrast_std\":")
+		_w_f64(&o, sr.contrast_std, 4)
+		_w_cstr(&o, "},\"tonal\":{\"dark_pct\":")
+		_w_f64(&o, sr.tonal_dark_pct, 4)
+		_w_cstr(&o, ",\"bright_pct\":")
+		_w_f64(&o, sr.tonal_bright_pct, 4)
+		_w_cstr(&o, "},\"margins\":{\"top\":")
+		_w_u64(&o, sr.margin_top as u64)
+		_w_cstr(&o, ",\"bottom\":")
+		_w_u64(&o, sr.margin_bottom as u64)
+		_w_cstr(&o, ",\"left\":")
+		_w_u64(&o, sr.margin_left as u64)
+		_w_cstr(&o, ",\"right\":")
+		_w_u64(&o, sr.margin_right as u64)
+		_w_cstr(&o, "},\"lines\":{\"horizontal\":")
+		_w_u64(&o, sr.h_line_count as u64)
+		_w_cstr(&o, ",\"vertical\":")
+		_w_u64(&o, sr.v_line_count as u64)
+		_w_cstr(&o, "},\"border_clip_mask\":")
+		_w_u64(&o, sr.border_clip_mask as u64)
+		_w_cstr(&o, ",\"truncation_hits\":")
+		_w_u64(&o, sr.truncation_hits as u64)
+		_w_byte(&o, 125)
+
+		if o.err ~= 0 then
+			return ERR_BUFFER
+		end
+		return o.len as i64
+	end
+
+	// Parse decimal / scientific float string (e.g. "67", "67.5", "6.7e1", "1.2e-1") -> f64 (0.0 on invalid)
+	export function cmp_parse_f64(src: *const u8, len: u64): f64
+		if src == nil or len == 0 then
+			return 0.0
+		end
+		local i: u64 = 0
+		while i < len and (src[i] == 32 or src[i] == 9) do
+			i = i + 1
+		end
+		if i >= len then
+			return 0.0
+		end
+		local neg: bool = false
+		if src[i] == 45 then
+			neg = true
+			i = i + 1
+		elseif src[i] == 43 then
+			i = i + 1
+		end
+		local val: f64 = 0.0
+		local digits: u64 = 0
+		while i < len and src[i] >= 48 and src[i] <= 57 do
+			val = val * 10.0 + ((src[i] - 48) as f64)
+			digits = digits + 1
+			i = i + 1
+		end
+		if i < len and src[i] == 46 then
+			i = i + 1
+			local scale: f64 = 0.1
+			while i < len and src[i] >= 48 and src[i] <= 57 do
+				val = val + ((src[i] - 48) as f64) * scale
+				scale = scale * 0.1
+				digits = digits + 1
+				i = i + 1
+			end
+		end
+		if digits == 0 then
+			return 0.0
+		end
+		// Optional exponent [eE][+-]?digits
+		if i < len and (src[i] == 101 or src[i] == 69) then
+			i = i + 1
+			local eneg: bool = false
+			if i < len and src[i] == 45 then
+				eneg = true
+				i = i + 1
+			elseif i < len and src[i] == 43 then
+				i = i + 1
+			end
+			local exp_v: i64 = 0
+			local edig: u64 = 0
+			while i < len and src[i] >= 48 and src[i] <= 57 do
+				if exp_v < 400 then
+					exp_v = exp_v * 10 + ((src[i] - 48) as i64)
+				end
+				edig = edig + 1
+				i = i + 1
+			end
+			if edig == 0 then
+				return 0.0
+			end
+			if eneg then
+				local k: i64 = 0
+				while k < exp_v do
+					val = val * 0.1
+					k = k + 1
+				end
+			else
+				local k: i64 = 0
+				while k < exp_v do
+					val = val * 10.0
+					k = k + 1
+				end
+			end
+		end
+		// Reject trailing non-whitespace garbage
+		while i < len and (src[i] == 32 or src[i] == 9) do
+			i = i + 1
+		end
+		if i ~= len then
+			return 0.0
+		end
+		if not _is_finite(val) then
+			return 0.0
+		end
+		if neg then
+			return -val
+		end
+		return val
+	end
+
+	// ------------------------------------------------------------------------
+	// 7. Zero-Libc PNG Encoder Wrapper (via Sapphire std/image/png.asm)
+	// ------------------------------------------------------------------------
+
+	export function cmp_encode_png(desc: *const CmpPngDesc): i64
+		if desc == nil or desc.rgba == nil or desc.dst == nil or desc.scratch == nil then
+			return ERR_INVALID
+		end
+		if desc.width == 0 or desc.height == 0 then
+			return ERR_INVALID
+		end
+		local out_len: usize = 0
+		local ed: it.EncodeDesc
+		ed.src = desc.rgba
+		ed.dst = desc.dst
+		ed.dst_capacity = desc.dst_cap as usize
+		ed.scratch_ptr = desc.scratch
+		ed.scratch_len = desc.scratch_cap as usize
+		ed.out_bytes = &out_len
+		ed.width = desc.width
+		ed.height = desc.height
+		ed.stride_bytes = desc.width * 4
+		ed.src_format = it.FMT_RGBA8 as u32
+		ed.quality = 0
+		ed.flags = 0
+		ed.color_space = 0
+		ed.transfer = 0
+		ed.hotspot_x = 0
+		ed.hotspot_y = 0
+		local rc: i32 = ipng.encode(&ed)
+		if rc ~= 0 then
+			return ERR_BUFFER
+		end
+		return out_len as i64
+	end
+
+end

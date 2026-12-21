@@ -215,6 +215,13 @@ def verify_tools_list(resp: dict):
         "ask": ({"prompt", "image", "system", "max_tokens"}, {"prompt"}),
         "status": (set(), set()),
         "unload": (set(), set()),
+        "compare": (
+            {"ref", "cand", "vlm", "ppd", "tolerance", "resize_mode", "roi", "ignore",
+             "max_regions", "merge_pad", "flip_thresh", "out_heatmap", "out_composite",
+             "prompt", "max_tokens"},
+            {"ref", "cand"},
+        ),
+        "analyze": ({"image", "roi", "ignore"}, {"image"}),
     }
     for name, (props, required) in expected.items():
         assert name in by_name, f"Missing tool {name}: {sorted(by_name)}"
@@ -278,7 +285,7 @@ def test_mcp_stdio():
         # 3. tools/list
         tl = client.request("tools/list", {}, timeout=10)
         verify_tools_list(tl)
-        print("PASS stdio tools/list: 6 tools with valid inputSchema")
+        print("PASS stdio tools/list: 8 tools with valid inputSchema")
 
         # 4. status BEFORE inference -> loaded false (lazy VRAM = 0 bytes)
         st0 = get_status_obj(client.request("tools/call", {"name": "status", "arguments": {}}, timeout=10))

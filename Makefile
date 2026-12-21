@@ -8,13 +8,16 @@ SAPPHIRE_OPT ?= max
 CC         ?= gcc
 CFLAGS     ?= -O3 -march=native -Wall -Wextra -pthread
 
-.PHONY: all clean check fmt test test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e test-server test-mcp server tools dirs
+.PHONY: all clean check fmt test test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e test-server test-mcp test-compare server tools dirs
 
 all: dirs tools server
 
 server: $(BUILD_DIR)/molmo3_server
 
-$(BUILD_DIR)/molmo3_server: src/molmo3_server.asm src/mcp.asm src/engine.asm src/gpu_dispatch.asm src/tokenizer.asm src/image_prep.asm src/image_decode.asm src/m3k_format.asm src/shaders/matmul.asm src/shaders/ops.asm src/shaders/attn.asm sapphire.toml | dirs
+src/compare_bridge.asm: src/compare_bridge.hydro $(STD_DIR)/image/metrics.asm $(STD_DIR)/image/geometry.asm $(STD_DIR)/image/scale.asm
+	$(HYDRO) compile --reproducible -S $(STD_DIR) $< -o $@
+
+$(BUILD_DIR)/molmo3_server: src/molmo3_server.asm src/mcp.asm src/compare_bridge.asm src/engine.asm src/gpu_dispatch.asm src/tokenizer.asm src/image_prep.asm src/image_decode.asm src/m3k_format.asm src/shaders/matmul.asm src/shaders/ops.asm src/shaders/attn.asm sapphire.toml | dirs
 	$(call sp_build_x86,$<,$@,-g $(BUILD_DIR)/molmo3_server.defogger)
 
 tools: $(BUILD_DIR)/convert_molmo3 $(BUILD_DIR)/gen_tiny_oracle
@@ -106,7 +109,10 @@ test-server: $(BUILD_DIR)/molmo3_server test-tiny-gen
 test-mcp: $(BUILD_DIR)/molmo3_server test-tiny-gen
 	python3 tests/test_mcp.py
 
-test: check test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e test-server test-mcp
+test-compare: $(BUILD_DIR)/molmo3_server test-tiny-gen
+	python3 tests/test_compare.py
+
+test: check test-gpu-gate test-matmul test-ops-attn test-tiny-gen test-tokenizer test-image-prep test-tiny-e2e test-server test-mcp test-compare
 
 clean:
 	rm -rf $(BUILD_DIR)

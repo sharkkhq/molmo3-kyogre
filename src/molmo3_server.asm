@@ -16,12 +16,18 @@ import "std/elf64_exe.asm" as elf_exe
 import "std/abi/linux.asm" as sys
 import "std/mem.asm" as mem
 import "std/fmt.asm" as fmt
+import "std/fmt_float.asm" as ff
+import "std/math/f64_bits.asm" as fb
 import "std/parse.asm" as prs
 import "std/json.asm" as json
 import "std/enc/codec.asm" as codec
 import "std/net/http.asm" as http
 import "std/os/linux.asm" as linux
 import "std/os/net_linux.asm" as net
+import "std/image/png.asm" as ipng
+import "std/image/scale.asm" as iscale
+import "std/image/metrics.asm" as im
+import "std/image/geometry.asm" as ig
 import "std/gpu/types.asm" as gt
 import "std/gpu/amd/pm4.asm" as apm4
 import "std/gpu/amd/compute.asm" as acs
@@ -33,6 +39,7 @@ import "molmo3/image_prep.asm" as imgp
 import "molmo3/image_decode.asm" as imgdec
 import "molmo3/engine.asm" as eng
 import "molmo3/mcp.asm" as mcp
+import "molmo3/compare_bridge.asm" as cmpb
 
 REQ_BUF_CAP     = 33554432          // 32 MiB HTTP / MCP request buffer
 RAW_IMG_CAP     = 16777216          // 16 MiB raw encoded image bytes
@@ -48,7 +55,7 @@ MAX_GEN_CAP     = 2048
 MCP_DEFAULT_IDLE_SEC = 300          // Auto-unload VRAM after 5 min idle in --mcp / --lazy mode
 MAX_IDLE_SEC    = 86400000          // ~2.7 years cap so idle_timeout_sec * 1000 never overflows u64
 
-// Single-turn multimodal inference request descriptor (64 bytes)
+// Single-turn multimodal inference request descriptor (80 bytes)
 struct M3InferReq, layout=c
     sys_ptr:    u64                 // +0
     sys_len:    u64                 // +8
@@ -60,8 +67,11 @@ struct M3InferReq, layout=c
     out_img_w:  u32                 // +52
     out_img_h:  u32                 // +56
     out_err:    u32                 // +60 (0=ok, 1=bad_img, 2=unsupported_img, 3=gpu_err)
+    rgba_ptr:   u64                 // +64 optional pre-decoded RGBA8 (e.g. annotated compare composite)
+    rgba_w:     u32                 // +72
+    rgba_h:     u32                 // +76
 end
-assert M3InferReq.SIZE == 64
+assert M3InferReq.SIZE == 80
 
 ehdr:
     emit elf_exe.wx(entry=_start, text_end=file_end, mem_end=bss_end)
@@ -229,6 +239,62 @@ contract handle_rest_inspect
 end
 
 contract handle_rest_point
+    inputs    rdi, rsi, rdx
+    outputs   none
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm15, flags
+    stack_net 0
+end
+
+contract save_png_file
+    inputs    rdi, rsi, rdx, rcx
+    outputs   rax
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm15, flags
+    stack_net 0
+end
+
+contract parse_json_rect
+    inputs    rdi, rsi, rdx
+    outputs   rax
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, flags
+    stack_net 0
+end
+
+contract parse_json_f64
+    inputs    rdi, rsi
+    outputs   rax
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm15, flags
+    stack_net 0
+end
+
+contract parse_json_ignore_array
+    inputs    rdi, rsi, rdx
+    outputs   rax, rdx
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, flags
+    stack_net 0
+end
+
+contract exec_analyze_common
+    inputs    rdi, rsi, rdx, rcx
+    outputs   rax
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm15, flags
+    stack_net 0
+end
+
+contract exec_compare_common
+    inputs    rdi, rsi, rdx, rcx
+    outputs   rax
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm15, flags
+    stack_net 0
+end
+
+contract handle_rest_compare
+    inputs    rdi, rsi, rdx
+    outputs   none
+    clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm15, flags
+    stack_net 0
+end
+
+contract handle_rest_analyze
     inputs    rdi, rsi, rdx
     outputs   none
     clobbers  rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm15, flags
@@ -1852,6 +1918,20 @@ run_infer_single:
         call now_mono_ms
         mov [rsp + frame.t_start_ms], rax
 
+        // Optional pre-decoded RGBA8 buffer (used by compare composite -> Molmo3 VLM, zero disk I/O!)
+        cmp qword [rbx + M3InferReq.rgba_ptr], 0
+        je .chk_src_img
+        mov eax, [rbx + M3InferReq.rgba_w]
+        mov edx, [rbx + M3InferReq.rgba_h]
+        test eax, eax
+        jz .err_bad_img
+        test edx, edx
+        jz .err_bad_img
+        mov [rbx + M3InferReq.out_img_w], eax
+        mov [rbx + M3InferReq.out_img_h], edx
+        jmp .load_gpu
+
+    .chk_src_img:
         // Validate & decode optional image on CPU BEFORE loading VRAM (fails fast at 0 B VRAM)
         mov rdi, [rbx + M3InferReq.img_ptr]
         mov rsi, [rbx + M3InferReq.img_len]
@@ -1895,7 +1975,11 @@ run_infer_single:
         cmp dword [rel g_eng + eng.M3Engine.hdr + m3k.M3kHeader.vit_grid], imgp.M3_GRID
         jne .err_unsup_img
 
+        mov rax, [rbx + M3InferReq.rgba_ptr]
+        test rax, rax
+        jnz .have_rgba_ptr
         mov rax, [rel g_rgba_buf]
+    .have_rgba_ptr:
         mov [rsp + frame.prep + imgp.M3PrepParams.rgba], rax
         mov eax, [rbx + M3InferReq.out_img_w]
         mov [rsp + frame.prep + imgp.M3PrepParams.width], eax
@@ -2572,7 +2656,7 @@ handle_mcp_jsonrpc:
         lea rdx, [rel str_tool_ask]
         call json.token_equals
         test rax, rax
-        jz .err_unk_tool
+        jz .t_chk_compare
 
         // Required args.prompt
         lea rdi, [rsp + frame.doc]
@@ -2611,6 +2695,88 @@ handle_mcp_jsonrpc:
         jle .run_text_tool
         mov [rsp + frame.req + M3InferReq.sys_ptr], r13
         mov [rsp + frame.req + M3InferReq.sys_len], rax
+        jmp .run_text_tool
+
+        // ---- Tool: compare ----
+    .t_chk_compare:
+        lea rdi, [rsp + frame.doc]
+        mov esi, [rsp + frame.name_tok]
+        lea rdx, [rel str_tool_compare]
+        call json.token_equals
+        test rax, rax
+        jz .t_chk_analyze
+        mov r15, [rel g_str_scr]
+        add r15, 13631488
+        lea rdi, [rsp + frame.doc]
+        mov esi, ebx
+        mov rdx, r15
+        mov ecx, 1048576
+        call exec_compare_common
+        test rax, rax
+        js .cmp_mcp_err
+        lea rdi, [rsp + frame.id_buf]
+        mov rsi, [rsp + frame.id_len]
+        mov rdx, r15
+        mov rcx, rax
+        xor r8d, r8d
+        mov r9, [rsp + frame.out_jw]
+        call mcp.mcp_build_tool_text
+        test rax, rax
+        jz .err_internal
+        mov eax, 1
+        jmp .done
+
+        // ---- Tool: analyze ----
+    .t_chk_analyze:
+        lea rdi, [rsp + frame.doc]
+        mov esi, [rsp + frame.name_tok]
+        lea rdx, [rel str_tool_analyze]
+        call json.token_equals
+        test rax, rax
+        jz .err_unk_tool
+        mov r15, [rel g_str_scr]
+        add r15, 13631488
+        lea rdi, [rsp + frame.doc]
+        mov esi, ebx
+        mov rdx, r15
+        mov ecx, 1048576
+        call exec_analyze_common
+        test rax, rax
+        js .cmp_mcp_err
+        lea rdi, [rsp + frame.id_buf]
+        mov rsi, [rsp + frame.id_len]
+        mov rdx, r15
+        mov rcx, rax
+        xor r8d, r8d
+        mov r9, [rsp + frame.out_jw]
+        call mcp.mcp_build_tool_text
+        test rax, rax
+        jz .err_internal
+        mov eax, 1
+        jmp .done
+
+    .cmp_mcp_err:
+        cmp rax, -1
+        je .err_params
+        lea rdx, [rel str_err_gpu_txt]
+        mov ecx, str_err_gpu_txt_end - str_err_gpu_txt
+        cmp rax, -2
+        jne .cmp_me3
+        lea rdx, [rel str_err_img_txt]
+        mov ecx, str_err_img_txt_end - str_err_img_txt
+        jmp .emit_terr
+    .cmp_me3:
+        cmp rax, -3
+        jne .cmp_me4
+        lea rdx, [rel str_err_fmt_txt]
+        mov ecx, str_err_fmt_txt_end - str_err_fmt_txt
+        jmp .emit_terr
+    .cmp_me4:
+        cmp rax, -4
+        jne .emit_terr
+        lea rdx, [rel str_err_dim_txt]
+        mov ecx, str_err_dim_txt_end - str_err_dim_txt
+        jmp .emit_terr
 
     .run_text_tool:
         lea rdi, [rsp + frame.req]
@@ -3078,8 +3244,1315 @@ handle_rest_point:
     ret
 
 // ============================================================================
+// Comparative Image Analysis Helpers (Pure Sapphire std/image/{metrics,geometry,scale,png})
+// ============================================================================
+
+// save_png_file(rdi=const u8* rgba, esi=w, edx=h, rcx=const u8* path_cstr) -> rax=1 ok / 0 fail
+save_png_file:
+    frame save rbx, r12, r13, r14, r15, locals(pd: cmpb.CmpPngDesc, path: u64, scr_sz: u64, dst_sz: u64, scr_ptr: u64, dst_ptr: u64, ok: u64), align 16
+        mov r12, rdi                // rgba
+        mov r13d, esi               // w
+        mov r14d, edx               // h
+        mov [rsp + frame.path], rcx
+        mov qword [rsp + frame.scr_ptr], 0
+        mov qword [rsp + frame.dst_ptr], 0
+        mov qword [rsp + frame.ok], 0
+
+        test r12, r12
+        jz .cleanup
+        test r13d, r13d
+        jz .cleanup
+        test r14d, r14d
+        jz .cleanup
+        test rcx, rcx
+        jz .cleanup
+
+        // Query exact PNG encoder scratch & output bound
+        mov edi, r13d
+        mov esi, r14d
+        mov edx, 1                  // it.FMT_RGBA8
+        call ipng.encode_scratch_size
+        test rax, rax
+        jz .cleanup
+        mov [rsp + frame.scr_sz], rax
+        mov rdi, rax
+        call alloc_anon
+        test rax, rax
+        jz .cleanup
+        mov [rsp + frame.scr_ptr], rax
+
+        mov edi, r13d
+        mov esi, r14d
+        xor edx, edx
+        call ipng.encode_bound
+        test rax, rax
+        jz .cleanup
+        mov [rsp + frame.dst_sz], rax
+        mov rdi, rax
+        call alloc_anon
+        test rax, rax
+        jz .cleanup
+        mov [rsp + frame.dst_ptr], rax
+
+        // Encode RGBA8 -> PNG in memory
+        mov [rsp + frame.pd + cmpb.CmpPngDesc.rgba], r12
+        mov rax, [rsp + frame.dst_ptr]
+        mov [rsp + frame.pd + cmpb.CmpPngDesc.dst], rax
+        mov rax, [rsp + frame.dst_sz]
+        mov [rsp + frame.pd + cmpb.CmpPngDesc.dst_cap], rax
+        mov rax, [rsp + frame.scr_ptr]
+        mov [rsp + frame.pd + cmpb.CmpPngDesc.scratch], rax
+        mov rax, [rsp + frame.scr_sz]
+        mov [rsp + frame.pd + cmpb.CmpPngDesc.scratch_cap], rax
+        mov [rsp + frame.pd + cmpb.CmpPngDesc.width], r13d
+        mov [rsp + frame.pd + cmpb.CmpPngDesc.height], r14d
+        lea rdi, [rsp + frame.pd]
+        call cmpb.cmp_encode_png
+        test rax, rax
+        jle .cleanup
+        mov r15, rax                // encoded PNG byte length
+
+        // Open output path safely (O_WRCREAT | O_CLOEXEC | O_NOFOLLOW, mode 0644)
+        mov rdi, sys.AT_FDCWD
+        mov rsi, [rsp + frame.path]
+        mov edx, sys.O_WRCREAT | sys.O_CLOEXEC | sys.O_NOFOLLOW
+        mov ecx, 0x1A4              // 0644
+        call linux.openat
+        test rax, rax
+        js .cleanup
+        mov rbx, rax                // fd
+        mov rdi, rbx
+        mov rsi, [rsp + frame.dst_ptr]
+        mov rdx, r15
+        call linux.write_all
+        mov r12, rax                // bytes written
+        mov rdi, rbx
+        call linux.close
+        cmp r12, r15
+        jne .cleanup
+        mov qword [rsp + frame.ok], 1
+
+    .cleanup:
+        mov rdi, [rsp + frame.dst_ptr]
+        test rdi, rdi
+        jz .free_scr
+        mov rsi, [rsp + frame.dst_sz]
+        call linux.munmap
+    .free_scr:
+        mov rdi, [rsp + frame.scr_ptr]
+        test rdi, rdi
+        jz .ret
+        mov rsi, [rsp + frame.scr_sz]
+        call linux.munmap
+    .ret:
+        mov rax, [rsp + frame.ok]
+    end
+    ret
+
+// parse_json_rect(rdi=json.JsonDoc*, esi=obj_tok, rdx=im.Rect* out) -> rax=1 ok / 0 fail
+parse_json_rect:
+    frame save rbx, r12, r13, align 16
+        mov rbx, rdi                // doc
+        mov r12d, esi               // obj_tok
+        mov r13, rdx                // out*
+
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_x]
+        call json.object_get
+        test rax, rax
+        js .fail
+        mov rdi, rbx
+        mov esi, eax
+        call json.as_u32
+        test rax, rax
+        jz .fail
+        mov [r13 + im.Rect.x], edx
+
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_y]
+        call json.object_get
+        test rax, rax
+        js .fail
+        mov rdi, rbx
+        mov esi, eax
+        call json.as_u32
+        test rax, rax
+        jz .fail
+        mov [r13 + im.Rect.y], edx
+
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_w]
+        call json.object_get
+        test rax, rax
+        js .fail
+        mov rdi, rbx
+        mov esi, eax
+        call json.as_u32
+        test rax, rax
+        jz .fail
+        mov [r13 + im.Rect.w], edx
+
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_h]
+        call json.object_get
+        test rax, rax
+        js .fail
+        mov rdi, rbx
+        mov esi, eax
+        call json.as_u32
+        test rax, rax
+        jz .fail
+        mov [r13 + im.Rect.h], edx
+        mov eax, 1
+        jmp .done
+    .fail:
+        xor eax, eax
+    .done:
+    end
+    ret
+
+// parse_json_f64(rdi=json.JsonDoc*, esi=tok_idx) -> rax=IEEE-754 f64 bits (0 if non-number)
+parse_json_f64:
+    frame save align 16
+        mov eax, esi
+        imul rax, rax, json.JsonToken.SIZE
+        mov rcx, [rdi + json.JsonDoc.tokens]
+        add rcx, rax
+        cmp byte [rcx + json.JsonToken.kind], json.JSON_NUMBER
+        jne .ret0
+        mov eax, [rcx + json.JsonToken.start]
+        mov edx, [rcx + json.JsonToken.end_off]
+        cmp rdx, rax
+        jbe .ret0
+        sub rdx, rax
+        mov rsi, [rdi + json.JsonDoc.src]
+        lea rdi, [rsi + rax]
+        mov rsi, rdx
+        call cmpb.cmp_parse_f64
+        jmp .done
+    .ret0:
+        xor eax, eax
+    .done:
+    end
+    ret
+
+// parse_json_ignore_array(rdi=json.JsonDoc*, esi=arr_tok, rdx=u64* out_alloc_bytes)
+//   -> (rax=Rect* or 0 if empty or -1 on invalid/OOM, rdx=count)
+// Dynamically allocates exact Rect array via mmap_anon (no artificial cap on ignore rectangles!).
+parse_json_ignore_array:
+    frame save rbx, r12, r13, r14, r15, locals(out_bytes_ptr: u64, arr_ptr: u64), align 16
+        mov rbx, rdi                // doc
+        mov r12d, esi               // arr_tok
+        mov [rsp + frame.out_bytes_ptr], rdx
+        mov qword [rdx], 0
+        mov qword [rsp + frame.arr_ptr], 0
+
+        // Require JSON_ARRAY token
+        mov eax, r12d
+        imul rax, rax, json.JsonToken.SIZE
+        mov rcx, [rbx + json.JsonDoc.tokens]
+        cmp byte [rcx + rax + json.JsonToken.kind], json.JSON_ARRAY
+        jne .fail
+
+        // Pass 1: count elements
+        mov rdi, rbx
+        mov esi, r12d
+        call json.first_child
+        mov r13d, eax
+        xor r14d, r14d              // count = 0
+    .cnt_lp:
+        test r13d, r13d
+        js .cnt_done
+        inc r14
+        mov rdi, rbx
+        mov esi, r13d
+        call json.next
+        mov r13d, eax
+        jmp .cnt_lp
+    .cnt_done:
+        test r14, r14
+        jz .empty
+
+        mov rdi, r14
+        shl rdi, 4                  // count * 16 (sizeof(Rect))
+        call alloc_anon
+        test rax, rax
+        jz .fail
+        mov [rsp + frame.arr_ptr], rax
+        mov rcx, r14
+        shl rcx, 4
+        mov rdx, [rsp + frame.out_bytes_ptr]
+        mov [rdx], rcx
+
+        // Pass 2: parse each {x, y, w, h} strictly
+        mov rdi, rbx
+        mov esi, r12d
+        call json.first_child
+        mov r13d, eax
+        xor r15d, r15d              // valid count
+    .fill_lp:
+        test r13d, r13d
+        js .done
+        mov rdx, r15
+        shl rdx, 4
+        add rdx, [rsp + frame.arr_ptr]
+        mov rdi, rbx
+        mov esi, r13d
+        call parse_json_rect
+        test rax, rax
+        jz .fail_free
+        inc r15
+        mov rdi, rbx
+        mov esi, r13d
+        call json.next
+        mov r13d, eax
+        jmp .fill_lp
+
+    .fail_free:
+        mov rdi, [rsp + frame.arr_ptr]
+        mov rcx, [rsp + frame.out_bytes_ptr]
+        mov rsi, [rcx]
+        mov qword [rcx], 0
+        call linux.munmap
+    .fail:
+        mov rax, -1
+        xor edx, edx
+        jmp .ret
+    .empty:
+        xor eax, eax
+        xor edx, edx
+        jmp .ret
+    .done:
+        mov rax, [rsp + frame.arr_ptr]
+        mov rdx, r15
+    .ret:
+    end
+    ret
+
+// ============================================================================
+// Unified Single-Image Deterministic Analysis (`analyze`, 0 B VRAM)
+// exec_analyze_common(rdi=JsonDoc*, esi=obj_tok, rdx=out_buf, rcx=out_cap)
+//   -> rax = JSON len, or negative (-1=bad_params, -2=bad_img, -3=unsup_img, -5=internal)
+// ============================================================================
+exec_analyze_common:
+    frame save rbx, r12, r13, r14, r15, locals(gd: ig.GeomCompareDesc, extra: cmpb.CmpJsonExtra, roi: im.Rect, ign_bytes: u64, ign_ptr: u64, scr_bytes: u64, scr_ptr: u64, res: i64, img_h: u32, _p0: u32), align 16
+        mov rbx, rdi                // doc
+        mov r12d, esi               // obj_tok
+        mov r13, rdx                // out_buf
+        mov r14, rcx                // out_cap
+        mov qword [rsp + frame.ign_ptr], 0
+        mov qword [rsp + frame.ign_bytes], 0
+        mov qword [rsp + frame.scr_ptr], 0
+        mov qword [rsp + frame.scr_bytes], 0
+        mov qword [rsp + frame.res], -1
+
+        // Required "image"
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_image]
+        call json.object_get
+        test rax, rax
+        js .cleanup
+        mov rdi, rbx
+        mov esi, eax
+        mov rdx, [rel g_str_scr]
+        mov ecx, 8388608
+        call json.unescape
+        test rax, rax
+        jle .cleanup
+
+        mov rdi, [rel g_str_scr]
+        mov rsi, rax
+        call load_image_source
+        test rax, rax
+        jnz .dec_img
+        mov qword [rsp + frame.res], -2
+        jmp .cleanup
+
+    .dec_img:
+        mov rsi, rax
+        mov rdi, [rel g_raw_img]
+        mov rdx, [rel g_rgba_buf]
+        mov ecx, RGBA_BUF_CAP
+        mov r8, [rel g_png_scr]
+        mov r9d, IMG_SCR_CAP
+        call imgdec.m3_decode_image_rgba
+        test rax, rax
+        jnz .dec_ok
+        mov qword [rsp + frame.res], -3
+        jmp .cleanup
+
+    .dec_ok:
+        mov r15d, eax               // w
+        mov [rsp + frame.img_h], edx
+        lea rdi, [rsp + frame.gd]
+        mov esi, ig.GeomCompareDesc.SIZE
+        call mem.zero
+        mov rax, [rel g_rgba_buf]
+        mov [rsp + frame.gd + ig.GeomCompareDesc.ref_rgba], rax
+        mov [rsp + frame.gd + ig.GeomCompareDesc.width], r15d
+        mov edx, [rsp + frame.img_h]
+        mov [rsp + frame.gd + ig.GeomCompareDesc.height], edx
+
+        // Optional "roi"
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_roi]
+        call json.object_get
+        test rax, rax
+        js .chk_ign
+        mov rdi, rbx
+        mov esi, eax
+        lea rdx, [rsp + frame.roi]
+        call parse_json_rect
+        test rax, rax
+        jz .cleanup                 // res == -1
+        mov eax, [rsp + frame.roi + im.Rect.x]
+        mov [rsp + frame.gd + ig.GeomCompareDesc.roi_x], eax
+        mov eax, [rsp + frame.roi + im.Rect.y]
+        mov [rsp + frame.gd + ig.GeomCompareDesc.roi_y], eax
+        mov eax, [rsp + frame.roi + im.Rect.w]
+        mov [rsp + frame.gd + ig.GeomCompareDesc.roi_w], eax
+        mov eax, [rsp + frame.roi + im.Rect.h]
+        mov [rsp + frame.gd + ig.GeomCompareDesc.roi_h], eax
+
+    .chk_ign:
+        // Optional "ignore" array
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_ignore]
+        call json.object_get
+        test rax, rax
+        js .run_an
+        mov rdi, rbx
+        mov esi, eax
+        lea rdx, [rsp + frame.ign_bytes]
+        call parse_json_ignore_array
+        cmp rax, -1
+        je .cleanup                 // res == -1
+        mov [rsp + frame.ign_ptr], rax
+        mov [rsp + frame.gd + ig.GeomCompareDesc.ignore_rects], rax
+        mov [rsp + frame.gd + ig.GeomCompareDesc.ignore_count], edx
+
+    .run_an:
+        mov edi, [rsp + frame.gd + ig.GeomCompareDesc.width]
+        mov esi, [rsp + frame.gd + ig.GeomCompareDesc.height]
+        call ig.edge_scratch_size
+        test rax, rax
+        jz .err_int
+        mov [rsp + frame.scr_bytes], rax
+        mov rdi, rax
+        call alloc_anon
+        test rax, rax
+        jz .err_int
+        mov [rsp + frame.scr_ptr], rax
+
+        lea rdi, [rsp + frame.extra]
+        mov esi, cmpb.CmpJsonExtra.SIZE
+        call mem.zero
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.dst_buf], r13
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.dst_cap], r14
+
+        lea rdi, [rsp + frame.gd]
+        mov rsi, [rsp + frame.scr_ptr]
+        mov rdx, [rsp + frame.scr_bytes]
+        lea rcx, [rsp + frame.extra]
+        call cmpb.cmp_analyze_json
+        cmp rax, cmpb.ERR_INVALID
+        je .cleanup                 // invalid ROI -> -1 (HTTP 400)
+        test rax, rax
+        js .err_int
+        mov [rsp + frame.res], rax
+        jmp .cleanup
+
+    .err_int:
+        mov qword [rsp + frame.res], -5
+
+    .cleanup:
+        mov rdi, [rsp + frame.scr_ptr]
+        test rdi, rdi
+        jz .free_ign
+        mov rsi, [rsp + frame.scr_bytes]
+        call linux.munmap
+    .free_ign:
+        mov rdi, [rsp + frame.ign_ptr]
+        test rdi, rdi
+        jz .ret
+        mov rsi, [rsp + frame.ign_bytes]
+        call linux.munmap
+    .ret:
+        mov rax, [rsp + frame.res]
+    end
+    ret
+
+// ============================================================================
+// Unified Comparative Image Analysis (`compare`, 0 B VRAM when vlm=off or auto+pass)
+// exec_compare_common(rdi=JsonDoc*, esi=obj_tok, rdx=out_buf, rcx=out_cap)
+//   -> rax = JSON len, or negative (-1=bad_params, -2=bad_img, -3=unsup_img, -4=size_mismatch, -5=internal/gpu)
+// ============================================================================
+exec_compare_common:
+    frame save rbx, r12, r13, r14, r15, locals(opts: cmpb.CmpOptions, bufs: cmpb.CmpBuffers, rep: cmpb.CmpReport, extra: cmpb.CmpJsonExtra, infer: M3InferReq, roi: im.Rect, heat_path: u8[1024], comp_path: u8[1024], heat_plen: u64, comp_plen: u64, uprompt_len: u64, ign_bytes: u64, ign_ptr: u64, map_bytes: u64, aligned_bytes: u64, heat_bytes: u64, comp_bytes: u64, reg_bytes: u64, out_buf: u64, out_cap: u64, vlm_mode: u32, max_toks: u32, res: i64), align 16
+        mov rbx, rdi                // doc
+        mov r12d, esi               // obj_tok
+        mov [rsp + frame.out_buf], rdx
+        mov [rsp + frame.out_cap], rcx
+        mov qword [rsp + frame.heat_plen], 0
+        mov qword [rsp + frame.comp_plen], 0
+        mov qword [rsp + frame.uprompt_len], 0
+        mov qword [rsp + frame.ign_ptr], 0
+        mov qword [rsp + frame.ign_bytes], 0
+        mov qword [rsp + frame.map_bytes], 0
+        mov qword [rsp + frame.aligned_bytes], 0
+        mov qword [rsp + frame.heat_bytes], 0
+        mov qword [rsp + frame.comp_bytes], 0
+        mov qword [rsp + frame.reg_bytes], 0
+        mov dword [rsp + frame.vlm_mode], 1    // default "auto"
+        mov dword [rsp + frame.max_toks], 256
+        mov qword [rsp + frame.res], -1
+
+        lea rdi, [rsp + frame.opts]
+        mov esi, cmpb.CmpOptions.SIZE
+        call mem.zero
+        lea rdi, [rsp + frame.bufs]
+        mov esi, cmpb.CmpBuffers.SIZE
+        call mem.zero
+        lea rdi, [rsp + frame.rep]
+        mov esi, cmpb.CmpReport.SIZE
+        call mem.zero
+        lea rdi, [rsp + frame.extra]
+        mov esi, cmpb.CmpJsonExtra.SIZE
+        call mem.zero
+
+        // 1. Decode required "ref" into g_rgba_buf
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_ref]
+        call json.object_get
+        test rax, rax
+        js .cleanup
+        mov rdi, rbx
+        mov esi, eax
+        mov rdx, [rel g_str_scr]
+        mov ecx, 8388608
+        call json.unescape
+        test rax, rax
+        jle .cleanup
+        mov rdi, [rel g_str_scr]
+        mov rsi, rax
+        call load_image_source
+        test rax, rax
+        jnz .dec_ref
+        mov qword [rsp + frame.res], -2
+        jmp .cleanup
+    .dec_ref:
+        mov rsi, rax
+        mov rdi, [rel g_raw_img]
+        mov rdx, [rel g_rgba_buf]
+        mov ecx, RGBA_BUF_CAP
+        mov r8, [rel g_png_scr]
+        mov r9d, IMG_SCR_CAP
+        call imgdec.m3_decode_image_rgba
+        test rax, rax
+        jnz .ref_ok
+        mov qword [rsp + frame.res], -3
+        jmp .cleanup
+    .ref_ok:
+        mov rcx, [rel g_rgba_buf]
+        mov [rsp + frame.opts + cmpb.CmpOptions.ref_rgba], rcx
+        mov [rsp + frame.opts + cmpb.CmpOptions.ref_w], eax
+        mov [rsp + frame.opts + cmpb.CmpOptions.ref_h], edx
+
+        // 2. Decode required "cand" into g_rgba_buf2
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_cand]
+        call json.object_get
+        test rax, rax
+        js .cleanup
+        mov rdi, rbx
+        mov esi, eax
+        mov rdx, [rel g_str_scr]
+        mov ecx, 8388608
+        call json.unescape
+        test rax, rax
+        jle .cleanup
+        mov rdi, [rel g_str_scr]
+        mov rsi, rax
+        call load_image_source
+        test rax, rax
+        jnz .dec_cand
+        mov qword [rsp + frame.res], -2
+        jmp .cleanup
+    .dec_cand:
+        mov rsi, rax
+        mov rdi, [rel g_raw_img]
+        mov rdx, [rel g_rgba_buf2]
+        mov ecx, RGBA_BUF_CAP
+        mov r8, [rel g_png_scr]
+        mov r9d, IMG_SCR_CAP
+        call imgdec.m3_decode_image_rgba
+        test rax, rax
+        jnz .cand_ok
+        mov qword [rsp + frame.res], -3
+        jmp .cleanup
+    .cand_ok:
+        mov rcx, [rel g_rgba_buf2]
+        mov [rsp + frame.opts + cmpb.CmpOptions.cand_rgba], rcx
+        mov [rsp + frame.opts + cmpb.CmpOptions.cand_w], eax
+        mov [rsp + frame.opts + cmpb.CmpOptions.cand_h], edx
+
+        // 3. Parse optional parameters
+        // "vlm": "off" | "auto" | "always"
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_vlm]
+        call json.object_get
+        test rax, rax
+        js .opt_ppd
+        mov r13d, eax
+        mov rdi, rbx
+        mov esi, r13d
+        lea rdx, [rel str_v_off]
+        call json.token_equals
+        test rax, rax
+        jz .vlm_chk_alw
+        mov dword [rsp + frame.vlm_mode], 0
+        jmp .opt_ppd
+    .vlm_chk_alw:
+        mov rdi, rbx
+        mov esi, r13d
+        lea rdx, [rel str_v_always]
+        call json.token_equals
+        test rax, rax
+        jz .vlm_chk_auto
+        mov dword [rsp + frame.vlm_mode], 2
+        jmp .opt_ppd
+    .vlm_chk_auto:
+        mov rdi, rbx
+        mov esi, r13d
+        lea rdx, [rel str_v_auto]
+        call json.token_equals
+        test rax, rax
+        jz .cleanup                 // invalid vlm value -> -1
+
+    .opt_ppd:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_ppd]
+        call json.object_get
+        test rax, rax
+        js .opt_tol
+        mov rdi, rbx
+        mov esi, eax
+        call parse_json_f64
+        mov [rsp + frame.opts + cmpb.CmpOptions.ppd], rax
+
+    .opt_tol:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_tolerance]
+        call json.object_get
+        test rax, rax
+        js .opt_rmode
+        mov rdi, rbx
+        mov esi, eax
+        call json.as_u32
+        test rax, rax
+        jz .opt_rmode
+        mov [rsp + frame.opts + cmpb.CmpOptions.tolerance], edx
+
+    .opt_rmode:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_resize_mode]
+        call json.object_get
+        test rax, rax
+        js .opt_maxreg
+        mov r13d, eax
+        mov rdi, rbx
+        mov esi, r13d
+        lea rdx, [rel str_v_fail]
+        call json.token_equals
+        test rax, rax
+        jnz .rm_0
+        mov rdi, rbx
+        mov esi, r13d
+        lea rdx, [rel str_v_overlap]
+        call json.token_equals
+        test rax, rax
+        jnz .rm_1
+        mov rdi, rbx
+        mov esi, r13d
+        lea rdx, [rel str_v_pad]
+        call json.token_equals
+        test rax, rax
+        jnz .rm_2
+        mov rdi, rbx
+        mov esi, r13d
+        lea rdx, [rel str_v_scale]
+        call json.token_equals
+        test rax, rax
+        jnz .rm_3
+        jmp .cleanup                // invalid resize_mode -> -1
+    .rm_0:
+        mov dword [rsp + frame.opts + cmpb.CmpOptions.resize_mode], 0
+        jmp .opt_maxreg
+    .rm_1:
+        mov dword [rsp + frame.opts + cmpb.CmpOptions.resize_mode], 1
+        jmp .opt_maxreg
+    .rm_2:
+        mov dword [rsp + frame.opts + cmpb.CmpOptions.resize_mode], 2
+        jmp .opt_maxreg
+    .rm_3:
+        mov dword [rsp + frame.opts + cmpb.CmpOptions.resize_mode], 3
+
+    .opt_maxreg:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_max_regions]
+        call json.object_get
+        test rax, rax
+        js .opt_mpad
+        mov rdi, rbx
+        mov esi, eax
+        call json.as_u32
+        test rax, rax
+        jz .opt_mpad
+        mov [rsp + frame.opts + cmpb.CmpOptions.max_regions], edx
+
+    .opt_mpad:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_merge_pad]
+        call json.object_get
+        test rax, rax
+        js .opt_fthr
+        mov rdi, rbx
+        mov esi, eax
+        call json.as_u32
+        test rax, rax
+        jz .opt_fthr
+        mov [rsp + frame.opts + cmpb.CmpOptions.merge_pad], edx
+
+    .opt_fthr:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_flip_thresh]
+        call json.object_get
+        test rax, rax
+        js .opt_mt
+        mov rdi, rbx
+        mov esi, eax
+        call parse_json_f64
+        movq xmm0, rax
+        cvtsd2ss xmm0, xmm0
+        movss [rsp + frame.opts + cmpb.CmpOptions.flip_thresh], xmm0
+
+    .opt_mt:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_max_tokens]
+        call json.object_get
+        test rax, rax
+        js .opt_roi
+        mov rdi, rbx
+        mov esi, eax
+        call json.as_u32
+        test rax, rax
+        jz .opt_roi
+        test edx, edx
+        jz .opt_roi
+        mov [rsp + frame.max_toks], edx
+
+    .opt_roi:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_roi]
+        call json.object_get
+        test rax, rax
+        js .opt_ign
+        mov rdi, rbx
+        mov esi, eax
+        lea rdx, [rsp + frame.roi]
+        call parse_json_rect
+        test rax, rax
+        jz .cleanup
+        mov eax, [rsp + frame.roi + im.Rect.x]
+        mov [rsp + frame.opts + cmpb.CmpOptions.roi_x], eax
+        mov eax, [rsp + frame.roi + im.Rect.y]
+        mov [rsp + frame.opts + cmpb.CmpOptions.roi_y], eax
+        mov eax, [rsp + frame.roi + im.Rect.w]
+        mov [rsp + frame.opts + cmpb.CmpOptions.roi_w], eax
+        mov eax, [rsp + frame.roi + im.Rect.h]
+        mov [rsp + frame.opts + cmpb.CmpOptions.roi_h], eax
+
+    .opt_ign:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_ignore]
+        call json.object_get
+        test rax, rax
+        js .opt_hpath
+        mov rdi, rbx
+        mov esi, eax
+        lea rdx, [rsp + frame.ign_bytes]
+        call parse_json_ignore_array
+        cmp rax, -1
+        je .cleanup                 // invalid ignore array or rect -> -1
+        mov [rsp + frame.ign_ptr], rax
+        mov [rsp + frame.opts + cmpb.CmpOptions.ignore_rects], rax
+        mov [rsp + frame.opts + cmpb.CmpOptions.ignore_count], edx
+
+    .opt_hpath:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_out_heatmap]
+        call json.object_get
+        test rax, rax
+        js .opt_cpath
+        mov rdi, rbx
+        mov esi, eax
+        lea rdx, [rsp + frame.heat_path]
+        mov ecx, 1023
+        call json.unescape
+        test rax, rax
+        jle .cleanup                // reject empty / oversized out_heatmap path -> -1
+        // Reject embedded NUL bytes in output path
+        xor ecx, ecx
+    .hp_nul:
+        cmp rcx, rax
+        jae .hp_ok
+        cmp byte [rsp + frame.heat_path + rcx], 0
+        je .cleanup
+        inc rcx
+        jmp .hp_nul
+    .hp_ok:
+        mov byte [rsp + frame.heat_path + rax], 0
+        mov [rsp + frame.heat_plen], rax
+        mov dword [rsp + frame.opts + cmpb.CmpOptions.want_heatmap], 1
+
+    .opt_cpath:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_out_composite]
+        call json.object_get
+        test rax, rax
+        js .opt_uprompt
+        mov rdi, rbx
+        mov esi, eax
+        lea rdx, [rsp + frame.comp_path]
+        mov ecx, 1023
+        call json.unescape
+        test rax, rax
+        jle .cleanup                // reject empty / oversized out_composite path -> -1
+        xor ecx, ecx
+    .cp_nul:
+        cmp rcx, rax
+        jae .cp_ok
+        cmp byte [rsp + frame.comp_path + rcx], 0
+        je .cleanup
+        inc rcx
+        jmp .cp_nul
+    .cp_ok:
+        mov byte [rsp + frame.comp_path + rax], 0
+        mov [rsp + frame.comp_plen], rax
+        mov dword [rsp + frame.opts + cmpb.CmpOptions.want_composite], 1
+
+    .opt_uprompt:
+        mov rdi, rbx
+        mov esi, r12d
+        lea rdx, [rel str_k_prompt]
+        call json.object_get
+        test rax, rax
+        js .alloc_work
+        mov r13, [rel g_str_scr]
+        add r13, 8388608
+        mov rdi, rbx
+        mov esi, eax
+        mov rdx, r13
+        mov ecx, 1048576
+        call json.unescape
+        test rax, rax
+        jle .alloc_work
+        mov [rsp + frame.uprompt_len], rax
+
+    .alloc_work:
+        // If VLM is enabled (auto or always), also render in-memory composite
+        cmp dword [rsp + frame.vlm_mode], 0
+        je .calc_dims
+        mov dword [rsp + frame.opts + cmpb.CmpOptions.want_composite], 1
+
+    .calc_dims:
+        // Early fail on size_mismatch when resize_mode == 0 (fail)
+        mov eax, [rsp + frame.opts + cmpb.CmpOptions.ref_w]
+        mov edx, [rsp + frame.opts + cmpb.CmpOptions.ref_h]
+        cmp eax, [rsp + frame.opts + cmpb.CmpOptions.cand_w]
+        jne .have_mismatch
+        cmp edx, [rsp + frame.opts + cmpb.CmpOptions.cand_h]
+        je .dims_eval
+    .have_mismatch:
+        cmp dword [rsp + frame.opts + cmpb.CmpOptions.resize_mode], 0
+        jne .dims_eval
+        mov qword [rsp + frame.res], -4
+        jmp .cleanup
+
+    .dims_eval:
+        // Compute max(ref_w, cand_w) and max(ref_h, cand_h) for safe dynamic buffer sizing
+        mov r14d, [rsp + frame.opts + cmpb.CmpOptions.ref_w]
+        mov eax, [rsp + frame.opts + cmpb.CmpOptions.cand_w]
+        cmp eax, r14d
+        cmova r14d, eax             // max_w
+        mov r15d, [rsp + frame.opts + cmpb.CmpOptions.ref_h]
+        mov eax, [rsp + frame.opts + cmpb.CmpOptions.cand_h]
+        cmp eax, r15d
+        cmova r15d, eax             // max_h
+
+        // Convert opts.ppd to ppd_milli matching std/image/metrics._sanitize_ppd_milli (+0.5 rounding!)
+        movsd xmm0, [rsp + frame.opts + cmpb.CmpOptions.ppd]
+        xorpd xmm1, xmm1
+        ucomisd xmm0, xmm1
+        jbe .ppd_def                // catches NaN (PF=1,ZF=1,CF=1) and <= 0.0
+        mov rax, 0x408F400000000000 // 1000.0
+        movq xmm1, rax
+        mulsd xmm0, xmm1
+        mov rax, 0x3FE0000000000000 // 0.5
+        movq xmm1, rax
+        addsd xmm0, xmm1
+        cvttsd2si rdx, xmm0
+        // Unsigned compare: +Inf / overflow yields 0x8000000000000000 >u 4096000 -> clamped!
+        cmp rdx, 4096000
+        jbe .ppd_chk_lo
+        mov edx, 4096000
+    .ppd_chk_lo:
+        cmp rdx, 1000
+        jae .ppd_m_ok
+        mov edx, 1000
+        jmp .ppd_m_ok
+    .ppd_def:
+        mov edx, 67000
+    .ppd_m_ok:
+        mov edi, r14d
+        mov esi, r15d
+        call cmpb.cmp_calc_scratch
+        test rax, rax
+        jz .err_int
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.work_scratch_len], rax
+        mov rdi, rax
+        call alloc_anon
+        test rax, rax
+        jz .err_int
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.work_scratch], rax
+
+        // Allocate flip_map & ssim_map (max_w * max_h * 4 each)
+        mov rax, r14
+        imul rax, r15
+        shl rax, 2
+        mov [rsp + frame.map_bytes], rax
+        mov rdi, rax
+        call alloc_anon
+        test rax, rax
+        jz .err_int
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.flip_map], rax
+        mov rdi, [rsp + frame.map_bytes]
+        call alloc_anon
+        test rax, rax
+        jz .err_int
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.ssim_map], rax
+
+        // Allocate aligned_ref & aligned_cand when resize_mode != 0
+        cmp dword [rsp + frame.opts + cmpb.CmpOptions.resize_mode], 0
+        je .alloc_heat
+        mov rax, [rsp + frame.map_bytes]
+        mov [rsp + frame.aligned_bytes], rax
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.aligned_cap], rax
+        mov rdi, rax
+        call alloc_anon
+        test rax, rax
+        jz .err_int
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.aligned_ref], rax
+        mov rdi, [rsp + frame.aligned_bytes]
+        call alloc_anon
+        test rax, rax
+        jz .err_int
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.aligned_cand], rax
+
+    .alloc_heat:
+        mov eax, [rsp + frame.opts + cmpb.CmpOptions.want_heatmap]
+        or eax, [rsp + frame.opts + cmpb.CmpOptions.want_composite]
+        test eax, eax
+        jz .alloc_regs
+        mov rax, [rsp + frame.map_bytes]
+        mov [rsp + frame.heat_bytes], rax
+        mov rdi, rax
+        call alloc_anon
+        test rax, rax
+        jz .err_int
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.heat_rgba], rax
+
+        cmp dword [rsp + frame.opts + cmpb.CmpOptions.want_composite], 0
+        je .alloc_regs
+        mov eax, 2457600            // 1280 * 480 * 4
+        mov [rsp + frame.comp_bytes], rax
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.comp_cap], rax
+        mov rdi, rax
+        call alloc_anon
+        test rax, rax
+        jz .err_int
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.comp_rgba], rax
+
+    .alloc_regs:
+        // Mathematical upper bound on 4-connected regions = (max_w * max_h) / 2 + 1 (prevents DoS mmap!)
+        mov rcx, r14
+        imul rcx, r15
+        shr rcx, 1
+        inc rcx
+        mov eax, [rsp + frame.opts + cmpb.CmpOptions.max_regions]
+        test eax, eax
+        jnz .reg_nz
+        mov eax, 16
+    .reg_nz:
+        cmp rax, rcx
+        jbe .reg_bounded
+        mov rax, rcx
+    .reg_bounded:
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.regions_cap], eax
+        imul rax, rax, ig.DiffRegion.SIZE
+        mov [rsp + frame.reg_bytes], rax
+        mov rdi, rax
+        call alloc_anon
+        test rax, rax
+        jz .err_int
+        mov [rsp + frame.bufs + cmpb.CmpBuffers.regions], rax
+
+        // 4. Execute full deterministic compare pipeline (0 B VRAM!)
+        lea rdi, [rsp + frame.opts]
+        lea rsi, [rsp + frame.bufs]
+        lea rdx, [rsp + frame.rep]
+        call cmpb.cmp_run
+        cmp rax, cmpb.ERR_MISMATCH
+        je .err_dim
+        cmp rax, cmpb.ERR_INVALID
+        je .cleanup                 // invalid ROI / options -> -1 (HTTP 400)
+        test rax, rax
+        js .err_int
+
+        // 5. Optional PNG artifact exports (propagate write/encode errors cleanly!)
+        cmp qword [rsp + frame.heat_plen], 0
+        je .chk_comp_save
+        mov rdi, [rsp + frame.bufs + cmpb.CmpBuffers.heat_rgba]
+        mov esi, [rsp + frame.bufs + cmpb.CmpBuffers.out_eval_w]
+        mov edx, [rsp + frame.bufs + cmpb.CmpBuffers.out_eval_h]
+        lea rcx, [rsp + frame.heat_path]
+        call save_png_file
+        test rax, rax
+        jz .err_int
+        lea rax, [rsp + frame.heat_path]
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.heat_path_ptr], rax
+        mov rax, [rsp + frame.heat_plen]
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.heat_path_len], rax
+
+    .chk_comp_save:
+        cmp qword [rsp + frame.comp_plen], 0
+        je .chk_vlm
+        mov rdi, [rsp + frame.bufs + cmpb.CmpBuffers.comp_rgba]
+        mov esi, [rsp + frame.bufs + cmpb.CmpBuffers.out_comp_w]
+        mov edx, [rsp + frame.bufs + cmpb.CmpBuffers.out_comp_h]
+        lea rcx, [rsp + frame.comp_path]
+        call save_png_file
+        test rax, rax
+        jz .err_int
+        lea rax, [rsp + frame.comp_path]
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.comp_path_ptr], rax
+        mov rax, [rsp + frame.comp_plen]
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.comp_path_len], rax
+
+    .chk_vlm:
+        // 6. Optional Grounded Molmo3-8B VLM Synthesis (skipped cleanly at 0 B VRAM when off or auto+pass!)
+        mov eax, [rsp + frame.vlm_mode]
+        test eax, eax
+        jz .emit_json
+        cmp eax, 2
+        je .run_vlm
+        cmp dword [rsp + frame.opts + cmpb.CmpOptions.out_needs_vlm], 0
+        je .emit_json
+
+    .run_vlm:
+        // Build grounded prompt into g_str_scr + 9437184 (64 KiB)
+        mov r13, [rel g_str_scr]
+        add r13, 9437184
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.dst_buf], r13
+        mov qword [rsp + frame.extra + cmpb.CmpJsonExtra.dst_cap], 65536
+        cmp qword [rsp + frame.uprompt_len], 0
+        je .vlm_no_up
+        mov rax, [rel g_str_scr]
+        add rax, 8388608
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.vlm_ptr], rax
+        mov rax, [rsp + frame.uprompt_len]
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.vlm_len], rax
+    .vlm_no_up:
+        lea rdi, [rsp + frame.opts]
+        lea rsi, [rsp + frame.rep]
+        lea rdx, [rsp + frame.bufs]
+        lea rcx, [rsp + frame.extra]
+        call cmpb.cmp_build_vlm_prompt
+        mov r14, rax                // prompt_len
+
+        // Clear extra.vlm_* before inference
+        mov qword [rsp + frame.extra + cmpb.CmpJsonExtra.vlm_ptr], 0
+        mov qword [rsp + frame.extra + cmpb.CmpJsonExtra.vlm_len], 0
+
+        lea rdi, [rsp + frame.infer]
+        mov esi, M3InferReq.SIZE
+        call mem.zero
+        lea rax, [rel str_sys_cmp]
+        mov [rsp + frame.infer + M3InferReq.sys_ptr], rax
+        mov qword [rsp + frame.infer + M3InferReq.sys_len], str_sys_cmp_end - str_sys_cmp
+        mov [rsp + frame.infer + M3InferReq.user_ptr], r13
+        mov [rsp + frame.infer + M3InferReq.user_len], r14
+        mov eax, [rsp + frame.max_toks]
+        mov [rsp + frame.infer + M3InferReq.max_toks], eax
+        mov rax, [rsp + frame.bufs + cmpb.CmpBuffers.comp_rgba]
+        mov [rsp + frame.infer + M3InferReq.rgba_ptr], rax
+        mov eax, [rsp + frame.bufs + cmpb.CmpBuffers.out_comp_w]
+        mov [rsp + frame.infer + M3InferReq.rgba_w], eax
+        mov eax, [rsp + frame.bufs + cmpb.CmpBuffers.out_comp_h]
+        mov [rsp + frame.infer + M3InferReq.rgba_h], eax
+
+        lea rdi, [rsp + frame.infer]
+        call run_infer_single
+        test rax, rax
+        js .err_int
+        mov rcx, [rel g_out_text]
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.vlm_ptr], rcx
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.vlm_len], rax
+
+    .emit_json:
+        mov rax, [rsp + frame.out_buf]
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.dst_buf], rax
+        mov rax, [rsp + frame.out_cap]
+        mov [rsp + frame.extra + cmpb.CmpJsonExtra.dst_cap], rax
+        lea rdi, [rsp + frame.opts]
+        lea rsi, [rsp + frame.rep]
+        lea rdx, [rsp + frame.bufs]
+        lea rcx, [rsp + frame.extra]
+        call cmpb.cmp_write_json
+        test rax, rax
+        js .err_int
+        mov [rsp + frame.res], rax
+        jmp .cleanup
+
+    .err_dim:
+        mov qword [rsp + frame.res], -4
+        jmp .cleanup
+    .err_int:
+        mov qword [rsp + frame.res], -5
+
+    .cleanup:
+        mov rdi, [rsp + frame.bufs + cmpb.CmpBuffers.regions]
+        test rdi, rdi
+        jz .f_comp
+        mov rsi, [rsp + frame.reg_bytes]
+        call linux.munmap
+    .f_comp:
+        mov rdi, [rsp + frame.bufs + cmpb.CmpBuffers.comp_rgba]
+        test rdi, rdi
+        jz .f_heat
+        mov rsi, [rsp + frame.comp_bytes]
+        call linux.munmap
+    .f_heat:
+        mov rdi, [rsp + frame.bufs + cmpb.CmpBuffers.heat_rgba]
+        test rdi, rdi
+        jz .f_acand
+        mov rsi, [rsp + frame.heat_bytes]
+        call linux.munmap
+    .f_acand:
+        mov rdi, [rsp + frame.bufs + cmpb.CmpBuffers.aligned_cand]
+        test rdi, rdi
+        jz .f_aref
+        mov rsi, [rsp + frame.aligned_bytes]
+        call linux.munmap
+    .f_aref:
+        mov rdi, [rsp + frame.bufs + cmpb.CmpBuffers.aligned_ref]
+        test rdi, rdi
+        jz .f_smap
+        mov rsi, [rsp + frame.aligned_bytes]
+        call linux.munmap
+    .f_smap:
+        mov rdi, [rsp + frame.bufs + cmpb.CmpBuffers.ssim_map]
+        test rdi, rdi
+        jz .f_fmap
+        mov rsi, [rsp + frame.map_bytes]
+        call linux.munmap
+    .f_fmap:
+        mov rdi, [rsp + frame.bufs + cmpb.CmpBuffers.flip_map]
+        test rdi, rdi
+        jz .f_wscr
+        mov rsi, [rsp + frame.map_bytes]
+        call linux.munmap
+    .f_wscr:
+        mov rdi, [rsp + frame.bufs + cmpb.CmpBuffers.work_scratch]
+        test rdi, rdi
+        jz .f_ign
+        mov rsi, [rsp + frame.bufs + cmpb.CmpBuffers.work_scratch_len]
+        call linux.munmap
+    .f_ign:
+        mov rdi, [rsp + frame.ign_ptr]
+        test rdi, rdi
+        jz .ret
+        mov rsi, [rsp + frame.ign_bytes]
+        call linux.munmap
+    .ret:
+        mov rax, [rsp + frame.res]
+    end
+    ret
+
+// ============================================================================
+// REST Handlers: POST /v1/compare and POST /v1/analyze
+// ============================================================================
+handle_rest_compare:
+    frame save rbx, r12, locals(doc: json.JsonDoc), align 16
+        mov rbx, rdi                // client_fd
+        mov rdi, rsi
+        mov rsi, rdx
+        mov rdx, [rel g_json_toks]
+        mov ecx, JSON_TOKS_CAP
+        lea r8, [rsp + frame.doc]
+        call json.parse
+        test rax, rax
+        jz .bad_json
+
+        mov r12, [rel g_str_scr]
+        add r12, 13631488
+        lea rdi, [rsp + frame.doc]
+        xor esi, esi
+        mov rdx, r12
+        mov ecx, 1048576
+        call exec_compare_common
+        test rax, rax
+        js .err
+        mov rdi, rbx
+        mov esi, 200
+        mov rdx, r12
+        mov rcx, rax
+        call send_http_json
+        jmp .done
+    .err:
+        cmp rax, -1
+        je .bad_json
+        cmp rax, -2
+        je .bad_img
+        cmp rax, -3
+        je .bad_fmt
+        cmp rax, -4
+        je .bad_dim
+        mov rdi, rbx
+        mov esi, 500
+        lea rdx, [rel str_err_cmp]
+        mov ecx, str_err_cmp_end - str_err_cmp
+        call send_http_json
+        jmp .done
+    .bad_json:
+        mov rdi, rbx
+        mov esi, 400
+        lea rdx, [rel str_err_json]
+        mov ecx, str_err_json_end - str_err_json
+        call send_http_json
+        jmp .done
+    .bad_img:
+        mov rdi, rbx
+        mov esi, 400
+        lea rdx, [rel str_err_img]
+        mov ecx, str_err_img_end - str_err_img
+        call send_http_json
+        jmp .done
+    .bad_fmt:
+        mov rdi, rbx
+        mov esi, 400
+        lea rdx, [rel str_err_fmt]
+        mov ecx, str_err_fmt_end - str_err_fmt
+        call send_http_json
+        jmp .done
+    .bad_dim:
+        mov rdi, rbx
+        mov esi, 400
+        lea rdx, [rel str_err_dim]
+        mov ecx, str_err_dim_end - str_err_dim
+        call send_http_json
+    .done:
+    end
+    ret
+
+handle_rest_analyze:
+    frame save rbx, r12, locals(doc: json.JsonDoc), align 16
+        mov rbx, rdi                // client_fd
+        mov rdi, rsi
+        mov rsi, rdx
+        mov rdx, [rel g_json_toks]
+        mov ecx, JSON_TOKS_CAP
+        lea r8, [rsp + frame.doc]
+        call json.parse
+        test rax, rax
+        jz .bad_json
+
+        mov r12, [rel g_str_scr]
+        add r12, 13631488
+        lea rdi, [rsp + frame.doc]
+        xor esi, esi
+        mov rdx, r12
+        mov ecx, 1048576
+        call exec_analyze_common
+        test rax, rax
+        js .err
+        mov rdi, rbx
+        mov esi, 200
+        mov rdx, r12
+        mov rcx, rax
+        call send_http_json
+        jmp .done
+    .err:
+        cmp rax, -1
+        je .bad_json
+        cmp rax, -2
+        je .bad_img
+        cmp rax, -3
+        je .bad_fmt
+        mov rdi, rbx
+        mov esi, 500
+        lea rdx, [rel str_err_cmp]
+        mov ecx, str_err_cmp_end - str_err_cmp
+        call send_http_json
+        jmp .done
+    .bad_json:
+        mov rdi, rbx
+        mov esi, 400
+        lea rdx, [rel str_err_json]
+        mov ecx, str_err_json_end - str_err_json
+        call send_http_json
+        jmp .done
+    .bad_img:
+        mov rdi, rbx
+        mov esi, 400
+        lea rdx, [rel str_err_img]
+        mov ecx, str_err_img_end - str_err_img
+        call send_http_json
+        jmp .done
+    .bad_fmt:
+        mov rdi, rbx
+        mov esi, 400
+        lea rdx, [rel str_err_fmt]
+        mov ecx, str_err_fmt_end - str_err_fmt
+        call send_http_json
+    .done:
+    end
+    ret
+
+// ============================================================================
 // HTTP Client Handler (GET /health, /v1/status, /v1/models; POST /v1/chat/completions,
-//                      /v1/inspect, /v1/point, /v1/unload, /mcp)
+//                      /v1/inspect, /v1/point, /v1/compare, /v1/analyze, /v1/unload, /mcp)
 // handle_client(rdi=client_fd)
 // ============================================================================
 handle_client:
@@ -3210,9 +4683,47 @@ handle_client:
     .chk_inspect:
         // POST /v1/inspect (11)
         cmp r15d, 11
-        jne .chk_mcp
+        jne .chk_compare
         mov rdi, r14
         lea rsi, [rel str_p_inspect]
+        mov edx, 11
+        call mem.eq
+        test rax, rax
+        jz .chk_compare
+        cmp byte [rsp + frame.req + http.HttpRequest.method_id], http.HTTP_METHOD_POST
+        jne .method_not_allowed
+        mov eax, [rsp + frame.req + http.HttpRequest.body_off]
+        lea rsi, [r12 + rax]
+        mov edx, [rsp + frame.req + http.HttpRequest.body_len]
+        mov rdi, rbx
+        call handle_rest_inspect
+        jmp .close
+
+    .chk_compare:
+        // POST /v1/compare (11)
+        cmp r15d, 11
+        jne .chk_analyze
+        mov rdi, r14
+        lea rsi, [rel str_p_compare]
+        mov edx, 11
+        call mem.eq
+        test rax, rax
+        jz .chk_analyze
+        cmp byte [rsp + frame.req + http.HttpRequest.method_id], http.HTTP_METHOD_POST
+        jne .method_not_allowed
+        mov eax, [rsp + frame.req + http.HttpRequest.body_off]
+        lea rsi, [r12 + rax]
+        mov edx, [rsp + frame.req + http.HttpRequest.body_len]
+        mov rdi, rbx
+        call handle_rest_compare
+        jmp .close
+
+    .chk_analyze:
+        // POST /v1/analyze (11)
+        cmp r15d, 11
+        jne .chk_mcp
+        mov rdi, r14
+        lea rsi, [rel str_p_analyze]
         mov edx, 11
         call mem.eq
         test rax, rax
@@ -3223,7 +4734,7 @@ handle_client:
         lea rsi, [r12 + rax]
         mov edx, [rsp + frame.req + http.HttpRequest.body_len]
         mov rdi, rbx
-        call handle_rest_inspect
+        call handle_rest_analyze
         jmp .close
 
     .chk_mcp:
@@ -3468,6 +4979,14 @@ _start:
     mov qword [rel g_tok_path], 0
     mov qword [rel g_cli_img], 0
     mov qword [rel g_cli_prompt], 0
+    mov qword [rel g_cli_ref], 0
+    mov qword [rel g_cli_cand], 0
+    mov qword [rel g_cli_vlm], 0
+    mov qword [rel g_cli_ppd], 0
+    mov qword [rel g_cli_tol], 0
+    mov qword [rel g_cli_resize], 0
+    mov qword [rel g_cli_heat], 0
+    mov qword [rel g_cli_comp], 0
     xor r14d, r14d                  // positional arg count (0=model, 1=tok, 2=port)
     xor r15d, r15d                  // idle_timeout explicitly set flag
 
@@ -3610,7 +5129,7 @@ _start:
     lea rsi, [rel str_f_point]
     call cstr_eq
     test eax, eax
-    jz .positional
+    jz .chk_cmp
     lea rax, [rbx + 2]
     cmp rax, r12
     jae .usage
@@ -3621,6 +5140,117 @@ _start:
     mov rax, [r13 + rbx * 8 + 16]
     mov [rel g_cli_prompt], rax
     add rbx, 2
+    jmp .arg_nx
+
+.chk_cmp:
+    mov rdi, [r13 + rbx * 8]
+    lea rsi, [rel str_f_compare]
+    call cstr_eq
+    test eax, eax
+    jz .chk_an
+    lea rax, [rbx + 2]
+    cmp rax, r12
+    jae .usage
+    mov dword [rel g_cli_mode], 3
+    mov dword [rel g_log_stderr], 1
+    mov rax, [r13 + rbx * 8 + 8]
+    mov [rel g_cli_ref], rax
+    mov rax, [r13 + rbx * 8 + 16]
+    mov [rel g_cli_cand], rax
+    add rbx, 2
+    jmp .arg_nx
+
+.chk_an:
+    mov rdi, [r13 + rbx * 8]
+    lea rsi, [rel str_f_analyze]
+    call cstr_eq
+    test eax, eax
+    jz .chk_vlm
+    inc rbx
+    cmp rbx, r12
+    jae .usage
+    mov dword [rel g_cli_mode], 4
+    mov dword [rel g_log_stderr], 1
+    mov rax, [r13 + rbx * 8]
+    mov [rel g_cli_img], rax
+    jmp .arg_nx
+
+.chk_vlm:
+    mov rdi, [r13 + rbx * 8]
+    lea rsi, [rel str_f_vlm]
+    call cstr_eq
+    test eax, eax
+    jz .chk_ppd
+    inc rbx
+    cmp rbx, r12
+    jae .usage
+    mov rax, [r13 + rbx * 8]
+    mov [rel g_cli_vlm], rax
+    jmp .arg_nx
+
+.chk_ppd:
+    mov rdi, [r13 + rbx * 8]
+    lea rsi, [rel str_f_ppd]
+    call cstr_eq
+    test eax, eax
+    jz .chk_tol
+    inc rbx
+    cmp rbx, r12
+    jae .usage
+    mov rax, [r13 + rbx * 8]
+    mov [rel g_cli_ppd], rax
+    jmp .arg_nx
+
+.chk_tol:
+    mov rdi, [r13 + rbx * 8]
+    lea rsi, [rel str_f_tol]
+    call cstr_eq
+    test eax, eax
+    jz .chk_rsz
+    inc rbx
+    cmp rbx, r12
+    jae .usage
+    mov rax, [r13 + rbx * 8]
+    mov [rel g_cli_tol], rax
+    jmp .arg_nx
+
+.chk_rsz:
+    mov rdi, [r13 + rbx * 8]
+    lea rsi, [rel str_f_resize]
+    call cstr_eq
+    test eax, eax
+    jz .chk_oh
+    inc rbx
+    cmp rbx, r12
+    jae .usage
+    mov rax, [r13 + rbx * 8]
+    mov [rel g_cli_resize], rax
+    jmp .arg_nx
+
+.chk_oh:
+    mov rdi, [r13 + rbx * 8]
+    lea rsi, [rel str_f_out_heat]
+    call cstr_eq
+    test eax, eax
+    jz .chk_oc
+    inc rbx
+    cmp rbx, r12
+    jae .usage
+    mov rax, [r13 + rbx * 8]
+    mov [rel g_cli_heat], rax
+    jmp .arg_nx
+
+.chk_oc:
+    mov rdi, [r13 + rbx * 8]
+    lea rsi, [rel str_f_out_comp]
+    call cstr_eq
+    test eax, eax
+    jz .positional
+    inc rbx
+    cmp rbx, r12
+    jae .usage
+    mov rax, [r13 + rbx * 8]
+    mov [rel g_cli_comp], rax
     jmp .arg_nx
 
 .positional:
@@ -3662,6 +5292,28 @@ _start:
     jmp .arg_lp
 
 .args_done:
+    // Standalone 0-VRAM CLI modes: --analyze (4) and --compare (3) with no model/tok (defaulting vlm=off)
+    cmp dword [rel g_cli_mode], 4
+    je .idle_ok
+    cmp dword [rel g_cli_mode], 3
+    jne .need_model
+    // In --compare: if model & tok omitted, require vlm == off (or unset -> default off)
+    cmp qword [rel g_model_path], 0
+    jne .need_model
+    mov rdi, [rel g_cli_vlm]
+    test rdi, rdi
+    jz .cmp_def_off
+    lea rsi, [rel str_v_off]
+    call cstr_eq
+    test eax, eax
+    jz .usage                       // --vlm auto/always requires <model.m3k> <tokenizer.m3t>
+    jmp .idle_ok
+.cmp_def_off:
+    lea rax, [rel str_v_off]
+    mov [rel g_cli_vlm], rax
+    jmp .idle_ok
+
+.need_model:
     cmp qword [rel g_model_path], 0
     je .usage
     cmp qword [rel g_tok_path], 0
@@ -3675,7 +5327,9 @@ _start:
     mov qword [rel g_idle_timeout_sec], MCP_DEFAULT_IDLE_SEC
 .idle_ok:
 
-    // 1. Open & mmap tokenizer.m3t (< 0.1 ms, host RAM only, 0 B VRAM)
+    // 1. Open & mmap tokenizer.m3t (< 0.1 ms, host RAM only, 0 B VRAM) — skipped in standalone --compare/--analyze
+    cmp qword [rel g_tok_path], 0
+    je .alloc_host_bufs
     mov rdi, sys.AT_FDCWD
     mov rsi, [rel g_tok_path]
     mov edx, sys.O_RDONLY | sys.O_CLOEXEC
@@ -3708,6 +5362,7 @@ _start:
     test rax, rax
     jz .fail_tok
 
+.alloc_host_bufs:
     // 2. Allocate host working buffers via demand-paged mmap_anon (0 physical RAM until touched)
     mov edi, REQ_BUF_CAP
     call alloc_anon
@@ -3726,6 +5381,12 @@ _start:
     test rax, rax
     jz .fail_oom
     mov [rel g_rgba_buf], rax
+
+    mov edi, RGBA_BUF_CAP
+    call alloc_anon
+    test rax, rax
+    jz .fail_oom
+    mov [rel g_rgba_buf2], rax
 
     mov edi, IMG_SCR_CAP
     call alloc_anon
@@ -3836,6 +5497,12 @@ _start:
     call linux.exit
 
 .run_cli:
+    // Dispatch standalone comparative CLI modes first (--compare=3, --analyze=4)
+    cmp dword [rel g_cli_mode], 3
+    je .cli_compare
+    cmp dword [rel g_cli_mode], 4
+    je .cli_analyze
+
     // One-shot --ask <img_or_none> <prompt> or --point <img_path> <target>
     lea rdi, [rel g_cli_req]
     mov esi, M3InferReq.SIZE
@@ -3958,6 +5625,253 @@ _start:
     xor edi, edi
     call linux.exit
 
+.cli_compare:
+    // Build a JSON request from CLI args in g_req_buf and reuse exec_compare_common!
+    lea rdi, [rel g_cli_jw]
+    mov rsi, [rel g_req_buf]
+    mov edx, 65536
+    call json.writer_init
+
+    lea rdi, [rel g_cli_jw]
+    lea rsi, [rel str_j_ref_pre]
+    mov edx, str_j_ref_pre_end - str_j_ref_pre
+    call json.writer_raw
+    mov rdi, [rel g_cli_ref]
+    call cstr_len
+    lea rdi, [rel g_cli_jw]
+    mov rsi, [rel g_cli_ref]
+    mov rdx, rax
+    call json.writer_string
+
+    lea rdi, [rel g_cli_jw]
+    lea rsi, [rel str_j_cand_mid]
+    mov edx, str_j_cand_mid_end - str_j_cand_mid
+    call json.writer_raw
+    mov rdi, [rel g_cli_cand]
+    call cstr_len
+    lea rdi, [rel g_cli_jw]
+    mov rsi, [rel g_cli_cand]
+    mov rdx, rax
+    call json.writer_string
+
+    cmp qword [rel g_cli_vlm], 0
+    je .cc_ppd
+    lea rdi, [rel g_cli_jw]
+    lea rsi, [rel str_j_vlm_mid]
+    mov edx, str_j_vlm_mid_end - str_j_vlm_mid
+    call json.writer_raw
+    mov rdi, [rel g_cli_vlm]
+    call cstr_len
+    lea rdi, [rel g_cli_jw]
+    mov rsi, [rel g_cli_vlm]
+    mov rdx, rax
+    call json.writer_string
+
+.cc_ppd:
+    cmp qword [rel g_cli_ppd], 0
+    je .cc_tol
+    // Validate CLI --ppd contains only JSON number characters [0-9.eE+-] (prevents JSON injection)
+    mov rdi, [rel g_cli_ppd]
+    call cstr_len
+    test rax, rax
+    jz .usage
+    mov r12, rax
+    mov rsi, [rel g_cli_ppd]
+    xor ecx, ecx
+.cc_ppd_chk:
+    cmp rcx, r12
+    jae .cc_ppd_ok
+    movzx edx, byte [rsi + rcx]
+    cmp dl, '0'
+    jb .cc_ppd_sym
+    cmp dl, '9'
+    jbe .cc_ppd_nx
+.cc_ppd_sym:
+    cmp dl, '.'
+    je .cc_ppd_nx
+    cmp dl, 'e'
+    je .cc_ppd_nx
+    cmp dl, 'E'
+    je .cc_ppd_nx
+    cmp dl, '+'
+    je .cc_ppd_nx
+    cmp dl, '-'
+    jne .usage
+.cc_ppd_nx:
+    inc rcx
+    jmp .cc_ppd_chk
+.cc_ppd_ok:
+    lea rdi, [rel g_cli_jw]
+    lea rsi, [rel str_j_ppd_mid]
+    mov edx, str_j_ppd_mid_end - str_j_ppd_mid
+    call json.writer_raw
+    lea rdi, [rel g_cli_jw]
+    mov rsi, [rel g_cli_ppd]
+    mov rdx, r12
+    call json.writer_raw
+
+.cc_tol:
+    cmp qword [rel g_cli_tol], 0
+    je .cc_rsz
+    // Validate CLI --tolerance as strict u64 and emit via json.writer_u64 (prevents JSON injection)
+    mov rdi, [rel g_cli_tol]
+    call cstr_len
+    mov rsi, rax
+    mov rdi, [rel g_cli_tol]
+    call fmt.parse_u64
+    test rdx, rdx
+    jz .usage
+    mov r12, rax
+    lea rdi, [rel g_cli_jw]
+    lea rsi, [rel str_j_tol_mid]
+    mov edx, str_j_tol_mid_end - str_j_tol_mid
+    call json.writer_raw
+    lea rdi, [rel g_cli_jw]
+    mov rsi, r12
+    call json.writer_u64
+
+.cc_rsz:
+    cmp qword [rel g_cli_resize], 0
+    je .cc_heat
+    lea rdi, [rel g_cli_jw]
+    lea rsi, [rel str_j_rsz_mid]
+    mov edx, str_j_rsz_mid_end - str_j_rsz_mid
+    call json.writer_raw
+    mov rdi, [rel g_cli_resize]
+    call cstr_len
+    lea rdi, [rel g_cli_jw]
+    mov rsi, [rel g_cli_resize]
+    mov rdx, rax
+    call json.writer_string
+
+.cc_heat:
+    cmp qword [rel g_cli_heat], 0
+    je .cc_comp
+    lea rdi, [rel g_cli_jw]
+    lea rsi, [rel str_j_heat_mid]
+    mov edx, str_j_heat_mid_end - str_j_heat_mid
+    call json.writer_raw
+    mov rdi, [rel g_cli_heat]
+    call cstr_len
+    lea rdi, [rel g_cli_jw]
+    mov rsi, [rel g_cli_heat]
+    mov rdx, rax
+    call json.writer_string
+
+.cc_comp:
+    cmp qword [rel g_cli_comp], 0
+    je .cc_close
+    lea rdi, [rel g_cli_jw]
+    lea rsi, [rel str_j_comp_mid]
+    mov edx, str_j_comp_mid_end - str_j_comp_mid
+    call json.writer_raw
+    mov rdi, [rel g_cli_comp]
+    call cstr_len
+    lea rdi, [rel g_cli_jw]
+    mov rsi, [rel g_cli_comp]
+    mov rdx, rax
+    call json.writer_string
+
+.cc_close:
+    lea rdi, [rel g_cli_jw]
+    lea rsi, [rel str_rbrace]
+    mov edx, 1
+    call json.writer_raw
+
+    mov rdi, [rel g_req_buf]
+    mov rsi, [rel g_cli_jw + json.JsonWriter.len]
+    mov rdx, [rel g_json_toks]
+    mov ecx, JSON_TOKS_CAP
+    lea r8, [rel g_cli_doc]
+    call json.parse
+    test rax, rax
+    jz .usage
+
+    lea rdi, [rel g_cli_doc]
+    xor esi, esi
+    mov rdx, [rel g_resp_buf]
+    mov ecx, RESP_BUF_CAP - 4
+    call exec_compare_common
+    test rax, rax
+    js .cli_cmp_err
+    mov rcx, rax
+    mov rsi, [rel g_resp_buf]
+    mov byte [rsi + rcx], 10
+    inc rcx
+    mov edi, sys.STDOUT
+    mov rdx, rcx
+    call linux.write_all
+    call unload_engine
+    xor edi, edi
+    call linux.exit
+
+.cli_analyze:
+    lea rdi, [rel g_cli_jw]
+    mov rsi, [rel g_req_buf]
+    mov edx, 65536
+    call json.writer_init
+    lea rdi, [rel g_cli_jw]
+    lea rsi, [rel str_j_img_pre]
+    mov edx, str_j_img_pre_end - str_j_img_pre
+    call json.writer_raw
+    mov rdi, [rel g_cli_img]
+    call cstr_len
+    lea rdi, [rel g_cli_jw]
+    mov rsi, [rel g_cli_img]
+    mov rdx, rax
+    call json.writer_string
+    lea rdi, [rel g_cli_jw]
+    lea rsi, [rel str_rbrace]
+    mov edx, 1
+    call json.writer_raw
+
+    mov rdi, [rel g_req_buf]
+    mov rsi, [rel g_cli_jw + json.JsonWriter.len]
+    mov rdx, [rel g_json_toks]
+    mov ecx, JSON_TOKS_CAP
+    lea r8, [rel g_cli_doc]
+    call json.parse
+    test rax, rax
+    jz .usage
+
+    lea rdi, [rel g_cli_doc]
+    xor esi, esi
+    mov rdx, [rel g_resp_buf]
+    mov ecx, RESP_BUF_CAP - 4
+    call exec_analyze_common
+    test rax, rax
+    js .cli_cmp_err
+    mov rcx, rax
+    mov rsi, [rel g_resp_buf]
+    mov byte [rsi + rcx], 10
+    inc rcx
+    mov edi, sys.STDOUT
+    mov rdx, rcx
+    call linux.write_all
+    xor edi, edi
+    call linux.exit
+
+.cli_cmp_err:
+    cmp rax, -4
+    je .cli_dim_err
+    cmp rax, -1
+    je .usage
+    lea rdi, [rel msg_fimg]
+    mov esi, msg_fimg_end - msg_fimg
+    call log_str
+    mov edi, 6
+    call linux.exit
+.cli_dim_err:
+    lea rdi, [rel str_err_dim_txt]
+    mov esi, str_err_dim_txt_end - str_err_dim_txt
+    call log_str
+    mov edi, sys.STDERR
+    lea rsi, [rel str_nl]
+    mov edx, 1
+    call linux.write_all
+    mov edi, 7
+    call linux.exit
+
 .cli_infer_fail:
     cmp dword [rel g_cli_req + M3InferReq.out_err], 3
     je .fail_eng
@@ -4017,10 +5931,16 @@ _start:
 // ============================================================================
 emit mem.text
 emit fmt.text
+emit ff.text
+emit fb.text
 emit prs.text
 emit json.text
 emit codec.text
 emit imgdec.text
+emit iscale.text
+emit im.text
+emit ig.text
+emit cmpb.text
 emit http.text
 emit linux.text
 emit linux.ipc
@@ -4041,6 +5961,7 @@ emit imgdec.rodata
 emit imgp.rodata
 emit eng.rodata
 emit mcp.rodata
+emit cmpb.rodata
 
 // ============================================================================
 // Strings & Templates
@@ -4055,6 +5976,14 @@ msg_usage:
     byte "  --device <path>        Override discrete DRM render node (e.g. /dev/dri/renderD128)\n"
     byte "  --ask <img|-> <prompt> One-shot multimodal or text query to stdout\n"
     byte "  --point <img> <target> One-shot pixel grounding JSON to stdout\n"
+    byte "  --compare <ref> <cand> Comparative analysis (Pixel Diff, SSIM, LDR-FLIP, Edges, optional VLM)\n"
+    byte "  --analyze <img>        Standalone 0-VRAM single-image geometry/edge/margin/clipping analysis\n"
+    byte "  --vlm <off|auto|always> VLM mode for --compare (default off standalone, auto with model)\n"
+    byte "  --ppd <N>              Viewing pixels-per-degree for LDR-FLIP (default 67)\n"
+    byte "  --tolerance <N>        Per-channel LSB tolerance for changed_gt_tol (default 0)\n"
+    byte "  --resize <fail|overlap|pad|scale> Dimension mismatch handling for --compare\n"
+    byte "  --out-heatmap <path>   Write Magma LDR-FLIP heatmap PNG\n"
+    byte "  --out-composite <path> Write annotated comparison composite PNG\n"
     byte "  -V, --version          Print version and exit\n"
     byte "  -h, --help             Print this help and exit\n"
 msg_usage_end:
@@ -4085,6 +6014,14 @@ str_f_port:      byte "--port", 0
 str_f_dev:       byte "--device", 0
 str_f_ask:       byte "--ask", 0
 str_f_point:     byte "--point", 0
+str_f_compare:   byte "--compare", 0
+str_f_analyze:   byte "--analyze", 0
+str_f_vlm:       byte "--vlm", 0
+str_f_ppd:       byte "--ppd", 0
+str_f_tol:       byte "--tolerance", 0
+str_f_resize:    byte "--resize", 0
+str_f_out_heat:  byte "--out-heatmap", 0
+str_f_out_comp:  byte "--out-composite", 0
 str_none:        byte "none", 0
 
 str_ctype_json:  byte "application/json", 0
@@ -4107,6 +6044,30 @@ str_k_image:     byte "image", 0
 str_k_prompt:    byte "prompt", 0
 str_k_target:    byte "target", 0
 str_k_region:    byte "region_hint", 0
+str_k_ref:       byte "ref", 0
+str_k_cand:      byte "cand", 0
+str_k_vlm:       byte "vlm", 0
+str_k_ppd:       byte "ppd", 0
+str_k_tolerance: byte "tolerance", 0
+str_k_resize_mode: byte "resize_mode", 0
+str_k_max_regions: byte "max_regions", 0
+str_k_merge_pad: byte "merge_pad", 0
+str_k_flip_thresh: byte "flip_thresh", 0
+str_k_roi:       byte "roi", 0
+str_k_ignore:    byte "ignore", 0
+str_k_out_heatmap: byte "out_heatmap", 0
+str_k_out_composite: byte "out_composite", 0
+str_k_x:         byte "x", 0
+str_k_y:         byte "y", 0
+str_k_w:         byte "w", 0
+str_k_h:         byte "h", 0
+str_v_off:       byte "off", 0
+str_v_auto:      byte "auto", 0
+str_v_always:    byte "always", 0
+str_v_fail:      byte "fail", 0
+str_v_overlap:   byte "overlap", 0
+str_v_pad:       byte "pad", 0
+str_v_scale:     byte "scale", 0
 
 str_m_init:      byte "initialize", 0
 str_m_ping:      byte "ping", 0
@@ -4119,6 +6080,8 @@ str_tool_inspect:byte "inspect", 0
 str_tool_ocr:    byte "ocr", 0
 str_tool_point:  byte "point", 0
 str_tool_ask:    byte "ask", 0
+str_tool_compare:byte "compare", 0
+str_tool_analyze:byte "analyze", 0
 
 str_r_user:      byte "user", 0
 str_r_assistant: byte "assistant", 0
@@ -4148,6 +6111,8 @@ str_def_inspect: byte "Describe this UI screenshot accurately. Transcribe all vi
 str_def_inspect_end:
 str_sys_ocr:     byte "Transcribe all visible text verbatim in reading order, preserving exact punctuation and capitalization. Reply in plain text only."
 str_sys_ocr_end:
+str_sys_cmp:     byte "You are a precise visual regression engineer. Use the deterministic Pixel Diff, SSIM, NVIDIA LDR-FLIP, and Edge/Shift/Clipping measurements together with the annotated comparison image to explain what changed in each numbered region and give concrete, actionable fixes."
+str_sys_cmp_end:
 str_def_ocr:     byte "Read all visible text in this image verbatim."
 str_def_ocr_end:
 
@@ -4197,6 +6162,8 @@ str_p_models:    byte "/v1/models"
 str_p_unload:    byte "/v1/unload"
 str_p_point:     byte "/v1/point"
 str_p_inspect:   byte "/v1/inspect"
+str_p_compare:   byte "/v1/compare"
+str_p_analyze:   byte "/v1/analyze"
 str_p_mcp:       byte "/mcp"
 str_p_chat:      byte "/v1/chat/completions"
 
@@ -4212,13 +6179,38 @@ str_err_fmt:     byte "{\"error\":{\"message\":\"unsupported or corrupt image fo
 str_err_fmt_end:
 str_err_gpu:     byte "{\"error\":{\"message\":\"GPU inference failed\"}}"
 str_err_gpu_end:
+str_err_cmp:     byte "{\"error\":{\"message\":\"image comparison/analysis processing failed\"}}"
+str_err_cmp_end:
+str_err_dim:     byte "{\"error\":{\"message\":\"image dimensions do not match (pass resize_mode: overlap|pad|scale to compare differing sizes)\"}}"
+str_err_dim_end:
 
 str_err_img_txt: byte "error: failed to read or base64-decode image source"
 str_err_img_txt_end:
 str_err_fmt_txt: byte "error: unsupported or corrupt image format (supports PNG/JPEG/WebP/BMP/GIF/QOI/TIFF/PNM/TGA) or mismatched model vit_grid"
 str_err_fmt_txt_end:
+str_err_dim_txt: byte "error: image dimensions do not match (pass resize_mode: overlap|pad|scale)"
+str_err_dim_txt_end:
 str_err_gpu_txt: byte "error: GPU inference failed on discrete RX 6700 XT"
 str_err_gpu_txt_end:
+
+str_j_ref_pre:   byte "{\"ref\":"
+str_j_ref_pre_end:
+str_j_cand_mid:  byte ",\"cand\":"
+str_j_cand_mid_end:
+str_j_vlm_mid:   byte ",\"vlm\":"
+str_j_vlm_mid_end:
+str_j_ppd_mid:   byte ",\"ppd\":"
+str_j_ppd_mid_end:
+str_j_tol_mid:   byte ",\"tolerance\":"
+str_j_tol_mid_end:
+str_j_rsz_mid:   byte ",\"resize_mode\":"
+str_j_rsz_mid_end:
+str_j_heat_mid:  byte ",\"out_heatmap\":"
+str_j_heat_mid_end:
+str_j_comp_mid:  byte ",\"out_composite\":"
+str_j_comp_mid_end:
+str_j_img_pre:   byte "{\"image\":"
+str_j_img_pre_end:
 
 str_e_parse:     byte "parse error", 0
 str_e_invreq:    byte "invalid request", 0
@@ -4275,6 +6267,7 @@ region bss, address=file_end
     g_req_buf:          reserve u64, align=8
     g_raw_img:          reserve u64, align=8
     g_rgba_buf:         reserve u64, align=8
+    g_rgba_buf2:        reserve u64, align=8
     g_png_scr:          reserve u64, align=8
     g_prep_pixels:      reserve u64, align=8
     g_prep_scr:         reserve u64, align=8
@@ -4288,6 +6281,14 @@ region bss, address=file_end
     g_dev_path:         reserve u64, align=8
     g_cli_img:          reserve u64, align=8
     g_cli_prompt:       reserve u64, align=8
+    g_cli_ref:          reserve u64, align=8
+    g_cli_cand:         reserve u64, align=8
+    g_cli_vlm:          reserve u64, align=8
+    g_cli_ppd:          reserve u64, align=8
+    g_cli_tol:          reserve u64, align=8
+    g_cli_resize:       reserve u64, align=8
+    g_cli_heat:         reserve u64, align=8
+    g_cli_comp:         reserve u64, align=8
     g_idle_timeout_sec: reserve u64, align=8
     g_last_activity_ms: reserve u64, align=8
     g_last_ttft_ms:     reserve u64, align=8
@@ -4305,6 +6306,7 @@ region bss, address=file_end
     g_accept_pfd:       reserve sys.PollFd, align=8
     g_cli_req:          reserve M3InferReq, align=8
     g_cli_jw:           reserve json.JsonWriter, align=8
+    g_cli_doc:          reserve json.JsonDoc, align=8
     g_stat_buf:         reserve u8[144], align=8
     g_utf8_buf:         reserve u8[256], align=16
     g_pt_fmt:           reserve u8[64], align=16

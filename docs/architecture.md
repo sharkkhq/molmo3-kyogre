@@ -1,6 +1,6 @@
 # Bare-Metal Molmo3-8B Inference Engine (Sapphire / AMD RDNA 2)
 
-A zero-libc, zero-Vulkan, zero-ROCm, zero-ImageMagick bare-metal multimodal inference engine built with [`~/Sharkk/sapphire`](../../sapphire) (`sapphire.toml`, strict-W^X ELF64, **714** statically proven contracts) to run [`allenai/Molmo3-8B`](https://huggingface.co/allenai/Molmo3-8B) locally on an **AMD Radeon RX 6700 XT (Navi 22 / RDNA 2, 12 GiB VRAM, 40 CUs, Wave32)** + **AMD Ryzen 9 7950X**, exposed as a local OpenAI-compatible HTTP/SSE+REST server and a native Model Context Protocol (MCP) server for **OpenCode V2** visual verification.
+A zero-libc, zero-Vulkan, zero-ROCm, zero-ImageMagick bare-metal multimodal inference engine built with [`~/Sharkk/sapphire`](../../sapphire) (`sapphire.toml`, strict-W^X ELF64, **714+** statically proven contracts) to run [`allenai/Molmo3-8B`](https://huggingface.co/allenai/Molmo3-8B) locally on an **AMD Radeon RX 6700 XT (Navi 22 / RDNA 2, 12 GiB VRAM, 40 CUs, Wave32)** + **AMD Ryzen 9 7950X**, exposed as a local OpenAI-compatible HTTP/SSE+REST server and a native Model Context Protocol (MCP) server for **OpenCode V2** visual verification, with a deterministic 0-VRAM comparative image analysis pipeline (Pixel Diff, SSIM, NVIDIA LDR-FLIP, Edge/Geometry/Shift/Clipping) and optional grounded Molmo3-8B synthesis.
 
 Design rubber-ducked across **Gemini 4 Neon**, **Gemini 4 Carbon**, and **Gemini 4 Hydrogen**.
 
@@ -72,7 +72,32 @@ Every Qwen3-8B linear dimension (`1024, 4096, 6144, 12288, 24576, 152064`) is a 
 
 ---
 
-## 5. OpenCode V2 Integration
+## 5. Deterministic Comparative Image Analysis (0 B VRAM) & Grounded VLM
+
+The comparative analysis stack is decode-only and never opens the GPU. It is built on two contract-proven Sapphire `std/image/` modules:
+
+- **`std/image/metrics`** (`metrics.asm`):
+  - `pixel_diff`: exact RGBA8 `total_pixels`/`changed_pixels`/`changed_gt_tol`, `changed_pct`, MAE/RMSE/PSNR over RGB, per-channel MAE and signed channel bias, max-abs diff + worst pixel, error-magnitude histogram (`0`, `1_2`, `3_8`, `9_32`, `33_255`), tonal crush/blowout counts, with ROI, ignore rectangles, and per-channel LSB tolerance.
+  - `ssim`: Wang et al. (2004) 11×11 separable Gaussian (σ=1.5, clamp-to-edge) over BT.709 luma, luminance/contrast/structure decomposition, `mean`/`min`/`p01`/`p05`/`dssim`, `min_xy`.
+  - `flip_ldr`: Andersson et al. (HPG 2020) perceptual LDR-FLIP — sRGB→Linear→XYZ→YCxCz, PPD-calibrated separable Spatial CSF, Hunt-adjusted CIELAB HyAB color error, 1st/2nd-order Gaussian-derivative feature error, weighted median/percentiles; `flip_to_magma_rgba8` renders the Magma error heatmap.
+- **`std/image/geometry`** (`geometry.asm`):
+  - `edge_compare`: Sobel-gradient edge masks (IoU/precision/recall), symmetric chamfer distance mean/max, horizontal/vertical layout-line detection with drift and max gap delta, border clipping mask (bits 1/2/4/8 = top/bottom/left/right) and truncation-run hits.
+  - `edge_analyze_single`: single-image edge density, luma mean/min/max/contrast std, tonal dark/bright percentages, margins, layout lines, border clipping mask, truncation hits.
+  - `cluster_regions`: dilation + union-find connected components + box merge with `merge_pad`, `flip_thresh`, `max_regions`, per-region FLIP/SSIM stats, projection-correlation `shift_dx`/`shift_dy`, clipped edges.
+  - `build_composite_rgba8`: annotated reference/candidate/heatmap comparison composite PNG.
+
+**`compare` pipeline** (MCP `tools.molmo3.compare`, `POST /v1/compare`, `--compare`):
+1. Decode `ref` and `cand` via native `std/image/` decoders (local path, `file://`, or `data:` URI).
+2. Handle dimension mismatch with `resize_mode`: `fail` (default error), `overlap`, `pad`, or `scale`; report `dimensions.{ref,cand,evaluated,size_mismatch}`.
+3. Run deterministic metrics over ROI minus `ignore` rectangles: `pixel_diff`, `ssim`, `flip` (default `ppd=67`), `edges`, clustered `regions` (`max_regions=16`, `merge_pad=8`, `flip_thresh=0.12`), plus optional `out_heatmap`/`out_composite` PNG artifacts.
+4. Optional grounded VLM synthesis controlled by `vlm`: `off` (always 0 B VRAM), `auto` (default: wakes Molmo3-8B only on regressions; identical/passing images stay 0 B VRAM), or `always`; custom `prompt`/`max_tokens` are appended to deterministic findings.
+5. Response: `verdict` (`pass`|`diff`), `exact_match`, `dimensions`, `pixel_diff`, `ssim`, `flip`, `edges`, `regions`/`regions_total`, `vlm_ran`, `vlm_analysis`, `artifacts`.
+
+**`analyze` pipeline** (MCP `tools.molmo3.analyze`, `POST /v1/analyze`, `--analyze`) runs `edge_analyze_single` (ROI/ignore aware) and returns width/height, edge density/px, luma stats, tonal dark/bright %, margins, layout lines, border clipping mask, and truncation hits — always 0 B VRAM.
+
+---
+
+## 6. OpenCode V2 Integration
 
 `opencode.jsonc` configures:
 - `providers.local-molmo3` (`@opencode/ai/providers/openai-compatible`, `encoding: "none"`, `capabilities: { tools: false, input: ["text", "image"], output: ["text"] }`) at `http://127.0.0.1:8090/v1`.
@@ -80,16 +105,16 @@ Every Qwen3-8B linear dimension (`1024, 4096, 6144, 12288, 24576, 152064`) is a 
 - `mcp.servers.molmo3` (`type: "local"`, `protocol: "legacy"`) launching `./build/molmo3_server --mcp models/molmo3-8b.m3k models/molmo3-8b.m3t` with startup/catalog/execution timeouts, consumed directly from OpenCode Code Mode.
 
 Interfaces:
-- **Native MCP stdio (`--mcp`) and Streamable HTTP (`POST /mcp`)**: JSON-RPC 2.0 built by the contract-verified `src/mcp.asm` routines (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, `shutdown`). Six wire tools exposed (registered under `tools.molmo3.*` in OpenCode): `point` (`image`, `target`, optional `max_tokens`), `inspect` (`image`, optional `prompt`/`max_tokens`), `ocr` (`image`, optional `region_hint`/`max_tokens`), `ask` (`prompt`, optional `image`/`system`/`max_tokens`), `status`, and `unload`. Point results are parsed by `mcp_parse_points_json` from `<points coords="(x,y)#id">label</points>` tags into safe JSON arrays.
-- **HTTP/SSE + REST**: `GET /health` (lazy load state, engine `molmo3-sapphire-rdna2`, GPU CUs/VRAM), `GET /v1/models`, `POST /v1/chat/completions` (SSE streaming with UTF-8 multi-byte buffering + non-streaming JSON with `usage` & `timings`), `POST /v1/inspect`, `POST /v1/point`, and `POST /v1/unload`.
-- **One-shot CLI**: `./build/molmo3_server --ask <image|-> <prompt> <model.m3k> <tokenizer.m3t>`, `--point <image> <target> <model.m3k> <tokenizer.m3t>`, plus `--help` and `--version`.
-- **Lazy VRAM**: `--mcp` and `--lazy` defer GPU open + weight DMA until the first inference call, report `loaded: false` in `/health` and `tools.molmo3.status` with **0 B VRAM**, auto-unload after 300 s idle, and immediately release VRAM via `tools.molmo3.unload` / `/v1/unload`.
+- **Native MCP stdio (`--mcp`) and Streamable HTTP (`POST /mcp`)**: JSON-RPC 2.0 built by the contract-verified `src/mcp.asm` routines (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, `shutdown`). Eight wire tools exposed (registered under `tools.molmo3.*` in OpenCode): `point` (`image`, `target`, optional `max_tokens`), `inspect` (`image`, optional `prompt`/`max_tokens`), `ocr` (`image`, optional `region_hint`/`max_tokens`), `compare` (`ref`, `cand`, optional `vlm`, `ppd`, `tolerance`, `resize_mode`, `roi`, `ignore`, `max_regions`, `merge_pad`, `flip_thresh`, `out_heatmap`, `out_composite`, `prompt`, `max_tokens`), `analyze` (`image`, optional `roi`, `ignore`), `ask` (`prompt`, optional `image`/`system`/`max_tokens`), `status`, and `unload`. Point results are parsed by `mcp_parse_points_json` from `<points coords="(x,y)#id">label</points>` tags into safe JSON arrays.
+- **HTTP/SSE + REST**: `GET /health` (lazy load state, engine `molmo3-sapphire-rdna2`, GPU CUs/VRAM), `GET /v1/models`, `POST /v1/chat/completions` (SSE streaming with UTF-8 multi-byte buffering + non-streaming JSON with `usage` & `timings`), `POST /v1/inspect`, `POST /v1/point`, `POST /v1/compare`, `POST /v1/analyze`, and `POST /v1/unload` (`GET /v1/compare` and `GET /v1/analyze` return HTTP 405).
+- **One-shot CLI**: `./build/molmo3_server --ask <image|-> <prompt> <model.m3k> <tokenizer.m3t>`, `--point <image> <target> <model.m3k> <tokenizer.m3t>`, deterministic standalone `--compare <ref> <cand> [--vlm off|auto|always] [--out-heatmap <png>] [--out-composite <png>]`, and `--analyze <image>` (no `.m3k`/`.m3t` needed; 0 B VRAM when `vlm=off`/analyze), plus `--help` and `--version`.
+- **Lazy VRAM**: `--mcp` and `--lazy` defer GPU open + weight DMA until the first inference call, report `loaded: false` in `/health` and `tools.molmo3.status` with **0 B VRAM**, auto-unload after 300 s idle, and immediately release VRAM via `tools.molmo3.unload` / `/v1/unload`. Deterministic `compare` (`vlm: "off"`, or `"auto"` when images pass), `analyze`, and `/v1/compare`/`/v1/analyze` keep `loaded: false` (0 B VRAM).
 
 The server normalizes OpenAI chat messages to Molmo3's strict alternating `user`/`assistant` template: folds `system`/`developer` into the first `user` turn, merges consecutive same-role messages, orders the image before text (single image per request), and resolves image inputs from direct local file paths, `file://` URIs, or `data:` URIs. Images are decoded natively by the zero-libc `std/image/` stack (`src/image_decode.asm`): PNG (1/2/4/8/16-bit, indexed, gray, interlaced), baseline & progressive JPEG, WebP (VP8/VP8L), BMP, GIF, QOI, TIFF, PNM/PPM/PGM/PAM, and TGA — zero ImageMagick.
 
 ---
 
-## 6. Measured RX 6700 XT Performance
+## 7. Measured RX 6700 XT Performance
 
 - **Cold boot + VRAM DMA load**: **0.92 s** (or **< 2 ms / 0 B VRAM** in `--mcp` / `--lazy` mode)
 - **Text decode**: **42.9 tok/s** (`286 ms` TTFT)
