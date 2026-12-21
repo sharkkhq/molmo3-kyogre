@@ -1,6 +1,6 @@
 # Bare-Metal Molmo3-8B Inference Engine (Sapphire / AMD RDNA 2)
 
-A zero-libc, zero-Vulkan, zero-ROCm, zero-ImageMagick bare-metal multimodal inference engine built with [`~/Projects/sapphire`](../../sapphire) (`sapphire.toml`, strict-W^X ELF64, **714** statically proven contracts) to run [`allenai/Molmo3-8B`](https://huggingface.co/allenai/Molmo3-8B) locally on an **AMD Radeon RX 6700 XT (Navi 22 / RDNA 2, 12 GiB VRAM, 40 CUs, Wave32)** + **AMD Ryzen 9 7950X**, exposed as a local OpenAI-compatible HTTP/SSE+REST server and a native Model Context Protocol (MCP) server for **OpenCode V2** visual verification.
+A zero-libc, zero-Vulkan, zero-ROCm, zero-ImageMagick bare-metal multimodal inference engine built with [`~/Sharkk/sapphire`](../../sapphire) (`sapphire.toml`, strict-W^X ELF64, **714** statically proven contracts) to run [`allenai/Molmo3-8B`](https://huggingface.co/allenai/Molmo3-8B) locally on an **AMD Radeon RX 6700 XT (Navi 22 / RDNA 2, 12 GiB VRAM, 40 CUs, Wave32)** + **AMD Ryzen 9 7950X**, exposed as a local OpenAI-compatible HTTP/SSE+REST server and a native Model Context Protocol (MCP) server for **OpenCode V2** visual verification.
 
 Design rubber-ducked across **Gemini 4 Neon**, **Gemini 4 Carbon**, and **Gemini 4 Hydrogen**.
 
@@ -48,7 +48,7 @@ Every Qwen3-8B linear dimension (`1024, 4096, 6144, 12288, 24576, 152064`) is a 
 
 ## 3. Sapphire / RDNA 2 Critical Invariants
 
-0. **Strict W^X ELF64 & Proven Contracts**: Built with `~/Projects/sapphire` via `sapphire.toml` (`molmo3 = "src"`). The standalone executable is emitted through `std/elf64_exe.asm` with W^X segments (`not a dynamic executable`, zero libc); every routine carries a Sapphire machine-checked contract (`inputs`, `outputs`, `clobbers`, `stack_max`, `stack_net`) — **695+** contracts proven with `0` violations and `0` findings.
+0. **Strict W^X ELF64 & Proven Contracts**: Built with `~/Sharkk/sapphire` via `sapphire.toml` (`molmo3 = "src"`). The standalone executable is emitted through `std/elf64_exe.asm` with W^X segments (`not a dynamic executable`, zero libc); every routine carries a Sapphire machine-checked contract (`inputs`, `outputs`, `clobbers`, `stack_max`, `stack_net`) — **714+** contracts proven with `0` violations and `0` findings.
 1. **Custom `emit_fast_dispatch` (over `std/gpu/amd/pm4.asm`)**: Do *not* use `amd_cs_emit_dispatch_flags(..., L1_ONLY)` from `std/gpu/amd/compute.asm:178` because it emits `GCR_GL2_INV` without `GCR_GL2_WB` at dispatch start (discarding dirty GL2 lines) and flushes the shader I-cache on every dispatch. Instead:
    - Flush `GLI | GLK | GLV | GL1 | GL2_WB | GL2_INV` once at IB start.
    - Emit `CS_PARTIAL_FLUSH` + `ACQUIRE_MEM(GCR_GLK_INV | GCR_GLV_INV | GCR_GL1_INV)` between dependent dispatches (keeping 4 MiB GL2 + 96 MiB Infinity Cache + I-cache hot).

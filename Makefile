@@ -1,4 +1,4 @@
-SAPPHIRE_DIR ?= $(HOME)/Projects/sapphire
+SAPPHIRE_DIR ?= $(HOME)/Sharkk/sapphire
 SAPPHIRE     ?= $(SAPPHIRE_DIR)/sapphire
 HYDRO        ?= $(SAPPHIRE_DIR)/hydro
 STD_DIR      ?= $(SAPPHIRE_DIR)/std

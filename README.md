@@ -1,6 +1,6 @@
 # molmo3-sapphire — Bare-Metal Molmo3-8B Inference & MCP Server for OpenCode
 
-A compact, zero-libc, zero-Vulkan, zero-ROCm, zero-ImageMagick bare-metal multimodal inference engine built with [`~/Projects/sapphire`](../sapphire) (Sapphire portable assembly, `sapphire.toml`) to run [`allenai/Molmo3-8B`](https://huggingface.co/allenai/Molmo3-8B) directly on an **AMD Radeon RX 6700 XT (RDNA 2 / Navi 22)** via `/dev/dri/renderD*`, exposed as a local OpenAI-compatible HTTP/SSE + REST API and a native **Model Context Protocol (MCP)** server for **OpenCode V2** visual verification.
+A compact, zero-libc, zero-Vulkan, zero-ROCm, zero-ImageMagick bare-metal multimodal inference engine built with [`~/Sharkk/sapphire`](../sapphire) (Sapphire portable assembly, `sapphire.toml`) to run [`allenai/Molmo3-8B`](https://huggingface.co/allenai/Molmo3-8B) directly on an **AMD Radeon RX 6700 XT (RDNA 2 / Navi 22)** via `/dev/dri/renderD*`, exposed as a local OpenAI-compatible HTTP/SSE + REST API and a native **Model Context Protocol (MCP)** server for **OpenCode V2** visual verification.
 
 ## Highlights
 
